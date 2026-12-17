@@ -73,12 +73,24 @@ A local build of et-platform `89e1b4f` (production) reproduces its loaded bytes 
   i=0 `ttyUSB1` PMIC, i=1 `ttyUSB2` SP, i=2 `ttyUSB3` Master Minion, i=3 `ttyUSB4` Maxion (silent with the
   production BL2, which does not start Maxion).
 
-## aifoundry1 card0 and card1  (last records: 2026-10-11)
+## aifoundry1 card0 and card1  (as of 2026-12-17 14:00 local)
 
-- card0 `0000:01:00.0` 32 GB, PMIC 1.6.1 `46e4`; overheats under load, watch temperature.
-- card1 `0000:02:00.0` 16 GB, PMIC 1.3.0 `d77f`; Linux/Maxion layouts that assume 32 GB do not fit.
-- The stock `dev_mngt_service` opens both cards' nodes whatever `-n` says: quiesce and lock **both** cards.
-- The host runs CI and other users' jobs; coordinate before stopping anything.
+- card0 `0000:01:00.0` devnum 0 `/dev/et0_mgmt`, 32 GB, PMIC 1.6.1 `46e4`, BL2 `89e1b4f (production)`, boot
+  counters 10/10 (SP console). Overheats under load, watch temperature.
+- card1 `0000:02:00.0` devnum 1 `/dev/et1_mgmt`, 16 GB, PMIC 1.3.0 `d77f`; Linux/Maxion layouts that assume
+  32 GB do not fit. No serial console yet.
+- The stock `dev_mngt_service` opens both cards' nodes whatever `-n` says: quiesce and lock **both** cards
+  (`et-reset` takes both locks itself).
+- Users: GitHub Actions runner `actions.runner.nekkoai-hf-hackathon.aifoundry1-et-soc1` (stop it for the
+  window after checking no job runs; `et-lab-health` reports `jobs running`). `et-opens`/`et-usaged` log opens.
+- Serial consoles (connected 2026-12-17): one FT4232H on host USB port `1-5`, wired to **card0 only** (a
+  reset of card1 produced nothing on any port). An older FT232R (serial `A50285BI`, port `1-8`, silent) holds
+  `ttyUSB0`, so tty numbers are shifted as on aifoundry2: by-path `usb-0:5:1.<i>` i=0 `ttyUSB1` PMIC,
+  i=1 `ttyUSB2` SP, i=2 `ttyUSB3` Master Minion, i=3 `ttyUSB4` Maxion (silent with the production BL2).
+- Warm resets 2026-12-17 13:57 (card0) and 13:58 (card1): both back in <=1 s at Gen4 x8, `et-lab-health`
+  OK afterwards. For card0 the stock CLI then crashed (`SIGABRT`: reopening `/dev/et0_mgmt` while the card
+  was being re-added gave `Operation not permitted`); the reset itself was fine. card0's root port logs
+  correctable PCIe errors all day (318 since boot), not caused by the reset.
 
 ## soc5 (bench)
 
