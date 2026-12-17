@@ -25,14 +25,32 @@ A local build of et-platform `89e1b4f` (production) reproduces its loaded bytes 
 - PMIC 1.5.0, running slot 1, hash `e722...`; OTA of either image above skips the PMIC.
 - **Active bank: BL2 `64cbe5ffa (linux)`** = et-platform PR #143 (Maxion control, `DM_CMD_MAXION_CTL`) on
   `1aaf55095`; candidate sha256 `c3ee51a637365a744b4941a92fe691cdb95a95c79a1fed51e35d5802a123a3d2`.
-  Single-card test suite passed (session 2026-12-17).
+  Single-card test suite passed (session 2026-12-17). Boot log on ttyUSB1 confirms
+  `GIT version: 64cbe5ffa (linux)`, boot counters 1/1, `SP Device Ready!`. It also prints
+  `Error programming Maxion Core PLL` (Maxion core PLL left in bypass; stub still boots) - open item.
+  Each reset logs one Critical `SP Runtime Error ... Count Beyond Threshold: 1` event in dmesg.
 - Passive bank: the previous firmware (thermal v2, BL2 `89e1b4f`), not read back.
 - **Outbound OTA from the PR #143 build: unproven.** Next session: OTA the base back (AGENTS.md section 6),
   verify, then decide which build stays.
 - Users: services `etsoc1-demo` and `etsoc1-chatbot` hold the card; stop before, start after.
-- After every reset, re-apply the clock/TDP guard (it trusts a stale success marker otherwise) and check it
-  prints `verified minion=600MHz noc=400MHz tdp=0W`:
-  `ET_BOARD_CLOCK_MARKER=/tmp/et-board-clock-guard.ok /usr/local/sbin/configure-et-board-clock`
+- After every card reset, re-apply the clock/TDP guard and check it prints `setting ...` then
+  `verified minion=600MHz noc=400MHz tdp=0W`. Its success marker is keyed to the *host* boot, so a card reset
+  does not invalidate it: reusing a marker path just prints `verified from boot marker` and changes nothing
+  (seen 2026-12-17 13:49). Use a fresh marker path every time:
+  `flock -n /run/lock/etsoc-shire0.lock env ET_BOARD_CLOCK_MARKER=/tmp/et-board-clock-guard.$(date +%s).ok /usr/local/sbin/configure-et-board-clock`
+- Serial consoles (connected 2026-12-17): FT4232H (no USB serial number) on host USB port `1-5`, 115200 8N1,
+  no flow control. Stable names `/dev/serial/by-path/pci-0000:00:14.0-usb-0:5:1.<i>-port0`:
+
+  | i | tty | Console | Talks when |
+  |---|---|---|---|
+  | 0 | ttyUSB0 | PMIC (SAMD20) firmware, `>` prompt | SP->PMIC commands, regulator writes, SoC reset |
+  | 1 | ttyUSB1 | Service Processor: ROM, BL1, BL2 (incl. `GIT version: <hash> (<variant>)`) | boot only; runtime logs go to the BAR0 trace |
+  | 2 | ttyUSB2 | Master Minion dispatcher | MM boot (`MM_READY`) |
+  | 3 | ttyUSB3 | Maxion (PR #143 boot stub prints hart 0 ID line) | Maxion boot |
+
+  Capture all four *before* a reset (`stty -F /dev/ttyUSB<i> 115200 cs8 -cstopb -parenb -crtscts clocal raw
+  -echo -hupcl; timeout 75 cat /dev/ttyUSB<i> > usb<i>.log &`). Read-only capture changes nothing on the card;
+  do not type into ttyUSB0 (PMIC console accepts commands, including reboot).
 - Host: Ubuntu 24.04, kernel 7.0.0-34-generic; SSH runs in a namespace with read-only `/run`; logs under
   `/root`. Has `et-reset` and `et-who`. Normal temperature under tests: ~47 C.
 

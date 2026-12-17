@@ -166,9 +166,11 @@ know who can power-cycle the host if the card does not come back (cards.md), and
    (`-u` is the request timeout in ms). Expect `Device is resetting` lines, one `Error Event Detected` (seen on
    a good reset too), and the card back within seconds. Then re-check BDF -> devnum -> `/dev/etN_mgmt` and the
    link (`lspci -s <BDF> -vv | grep LnkSta`: 16GT/s x8). If it does not come back, do not loop; see section 7.
-7. **Card-specific post-reset duties** (cards.md), then verify they took effect on the card.
-8. **Identity**: prove the new BL2 runs. Best: a command or string only this build has (for the PR 143 build,
-   `et-maxion status`, i.e. `DM_CMD_MAXION_CTL`; the tool is in et-platform `device-bootloaders/tools/maxion/`).
+7. **Card-specific post-reset duties** (cards.md), then verify they took effect on the card. A guard that
+   says it is already done is not verification (aifoundry3's clock guard skipped after a card reset).
+8. **Identity**: prove the new BL2 runs. If the card has serial consoles (cards.md), capture them across the
+   reset: the SP console prints `GIT version: <hash> (<variant>)` at boot, which settles it. Otherwise use
+   a command or string only this build has (for the PR 143 build, `et-maxion status`, i.e. `DM_CMD_MAXION_CTL`; the tool is in et-platform `device-bootloaders/tools/maxion/`).
    A feature check tells old from new, not one new build from another; say which you proved. After reset the
    BAR0 log window may hold only a line or two, without the `GIT version` line; that is not a failure.
 9. **Tests**, under the lock, one at a time, always with `--mode=pcie` (without it some run on the simulator and
