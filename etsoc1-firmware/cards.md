@@ -41,6 +41,8 @@ A local build of et-platform `89e1b4f` (production) reproduces its loaded bytes 
 - Serial consoles (connected 2026-12-17): FT4232H (no USB serial number) on host USB port `1-5`, 115200 8N1,
   no flow control. Stable names `/dev/serial/by-path/pci-0000:00:14.0-usb-0:5:1.<i>-port0`:
 
+  Same channel order on aifoundry2 (tty numbers differ there).
+
   | i | tty | Console | Talks when |
   |---|---|---|---|
   | 0 | ttyUSB0 | PMIC (SAMD20) firmware, `>` prompt | SP->PMIC commands, regulator writes, SoC reset |
@@ -54,11 +56,22 @@ A local build of et-platform `89e1b4f` (production) reproduces its loaded bytes 
 - Host: Ubuntu 24.04, kernel 7.0.0-34-generic; SSH runs in a namespace with read-only `/run`; logs under
   `/root`. Has `et-reset` and `et-who`. Normal temperature under tests: ~47 C.
 
-## aifoundry2 card0  (last records: 2026-10-10)
+## aifoundry2 card0  (as of 2026-12-17 13:54 local)
 
-- PCI `0000:02:00.0`, 32 GB, PMIC 1.5.0 `e722`. Thermal v2 installed by OTA on 2026-10-10, warm reset OK then.
-- History: on 2026-10-08 a warm reset after OTA did not re-enumerate; a cold power cycle was needed. Treat
-  resets here as possibly needing the host owner. Ran hot once (71-74 C idle), later ~47 C.
+- PCI `0000:02:00.0`, devnum 0, `/dev/et0_mgmt`, Gen4 x8, 32 GB, PMIC 1.5.0 `e722`.
+- Running BL2 `89e1b4f (production)` (thermal v2, from the SP console), boot counters 13/13. Base image
+  `/root/et-firmware/flash-thermal-aifoundry2-card0.bin`.
+- Users: GitHub Actions runner `actions.runner.aifoundry-org-hf-hackathon.aifoundry2-et-soc1` (check no
+  `Runner.Worker` is running, then stop the service for the window); `et-usaged` logs holders. No clock guard.
+- Warm reset 2026-12-17 13:53 via `et-reset 0`: back in <1 s at Gen4 x8; one correctable AER RxErr on root
+  port `00:01.1` during the reset; no SP runtime error event (unlike the PR #143 build on aifoundry3).
+- History: on 2026-10-08 a warm reset after OTA did not re-enumerate and needed a cold power cycle; resets on
+  2026-10-10 and 2026-12-17 were fine. Ran hot once (71-74 C idle), later ~47 C.
+- Serial consoles (connected 2026-12-17): FT4232H on host USB port `1-5`, 115200 8N1. An older FT232R
+  (serial `AG0KDA8K`, port `1-6`, purpose unknown, silent) takes `ttyUSB0`, so the tty numbers are shifted by
+  one against aifoundry3; use `/dev/serial/by-path/pci-0000:00:14.0-usb-0:5:1.<i>-port0`:
+  i=0 `ttyUSB1` PMIC, i=1 `ttyUSB2` SP, i=2 `ttyUSB3` Master Minion, i=3 `ttyUSB4` Maxion (silent with the
+  production BL2, which does not start Maxion).
 
 ## aifoundry1 card0 and card1  (last records: 2026-10-11)
 
