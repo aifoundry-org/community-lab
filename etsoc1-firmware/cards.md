@@ -1,0 +1,56 @@
+# Cards: identity, known-good images, current state
+
+Update this file after every live session on a card. "As of" dates matter: anything older than the
+last session on that card is history, not state. Re-check BDFs after host reboots.
+
+## Known-good base images
+
+Each host keeps its cards' known-good full images in `/root/et-firmware/flash-thermal-<host>-card<N>.bin`
+("thermal v2" build). Pin by sha256, not by filename; host-side `SHA256SUMS` files have been stale before.
+
+| Image | sha256 | SP_BL2 | Notes |
+|---|---|---|---|
+| aifoundry2 card0, aifoundry3 card0 | `a70243b843138b3b27697d8aecea1946e73a07c0dfdd43471566693110fff3cb` | `89e1b4f (production)` | SP_BL1 `836a4ab`; Minions `836a4ab-dirty`; PMIC_FW_S0 = S1 = 1.5.0 `e7229d72`, linked 0x2000, boards 0 |
+| aifoundry1 card1 | `18e331684bff0015dad7eac58190eee7f2a8e43a7aecf6b882a90f51b3f2b434` | not re-inspected | different PMIC family (1.3.0) |
+| aifoundry1 card0 | `cbcd3aba16f5780609c76842669856ff851d1890e385d3e6fd4ab5614d1b4c47` | not re-inspected | |
+
+The fleet's BL2 ELF for `89e1b4f` has sha256 `d2f0be53d4c88dc26207e9fb2bd0088e827d88f9d4b402063210fd80c8f0ec92`.
+A local build of et-platform `89e1b4f` (production) reproduces its loaded bytes exactly (`etfw.py repro` OK,
+2026-12-17); the whole ELF differs only in toolchain `.comment`/debug sections. et-platform `master` at
+`1aaf55095` has the same firmware sources as `89e1b4f`.
+
+## aifoundry3 card0  (as of 2026-12-17 13:00 local)
+
+- PCI `0000:02:00.0`, devnum 0, `/dev/et0_mgmt`, lock `/run/lock/etsoc-shire0.lock`, Gen4 x8, 32 GB.
+- PMIC 1.5.0, running slot 1, hash `e722...`; OTA of either image above skips the PMIC.
+- **Active bank: BL2 `64cbe5ffa (linux)`** = et-platform PR #143 (Maxion control, `DM_CMD_MAXION_CTL`) on
+  `1aaf55095`; candidate sha256 `c3ee51a637365a744b4941a92fe691cdb95a95c79a1fed51e35d5802a123a3d2`.
+  Single-card test suite passed (session 2026-12-17).
+- Passive bank: the previous firmware (thermal v2, BL2 `89e1b4f`), not read back.
+- **Outbound OTA from the PR #143 build: unproven.** Next session: OTA the base back (AGENTS.md section 6),
+  verify, then decide which build stays.
+- Users: services `etsoc1-demo` and `etsoc1-chatbot` hold the card; stop before, start after.
+- After every reset, re-apply the clock/TDP guard (it trusts a stale success marker otherwise) and check it
+  prints `verified minion=600MHz noc=400MHz tdp=0W`:
+  `ET_BOARD_CLOCK_MARKER=/tmp/et-board-clock-guard.ok /usr/local/sbin/configure-et-board-clock`
+- Host: Ubuntu 24.04, kernel 7.0.0-34-generic; SSH runs in a namespace with read-only `/run`; logs under
+  `/root`. Has `et-reset` and `et-who`. Normal temperature under tests: ~47 C.
+
+## aifoundry2 card0  (last records: 2026-10-10)
+
+- PCI `0000:02:00.0`, 32 GB, PMIC 1.5.0 `e722`. Thermal v2 installed by OTA on 2026-10-10, warm reset OK then.
+- History: on 2026-10-08 a warm reset after OTA did not re-enumerate; a cold power cycle was needed. Treat
+  resets here as possibly needing the host owner. Ran hot once (71-74 C idle), later ~47 C.
+
+## aifoundry1 card0 and card1  (last records: 2026-10-11)
+
+- card0 `0000:01:00.0` 32 GB, PMIC 1.6.1 `46e4`; overheats under load, watch temperature.
+- card1 `0000:02:00.0` 16 GB, PMIC 1.3.0 `d77f`; Linux/Maxion layouts that assume 32 GB do not fit.
+- The stock `dev_mngt_service` opens both cards' nodes whatever `-n` says: quiesce and lock **both** cards.
+- The host runs CI and other users' jobs; coordinate before stopping anything.
+
+## soc5 (bench)
+
+Bench card with a physical SPI programmer and power control; the only place where a non-booting card can be
+recovered quickly. Use it for risky changes (PMIC, layout, new boot paths), not as a mandatory rehearsal for
+an SP_BL2-only OTA. Its state is whatever the last bench session left; check before use.
