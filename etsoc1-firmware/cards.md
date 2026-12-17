@@ -19,19 +19,19 @@ A local build of et-platform `89e1b4f` (production) reproduces its loaded bytes 
 2026-12-17); the whole ELF differs only in toolchain `.comment`/debug sections. et-platform `master` at
 `1aaf55095` has the same firmware sources as `89e1b4f`.
 
-## aifoundry3 card0  (as of 2026-12-17 13:00 local)
+## aifoundry3 card0  (as of 2026-12-17 14:34 local)
 
 - PCI `0000:02:00.0`, devnum 0, `/dev/et0_mgmt`, lock `/run/lock/etsoc-shire0.lock`, Gen4 x8, 32 GB.
 - PMIC 1.5.0, running slot 1, hash `e722...`; OTA of either image above skips the PMIC.
 - **Active bank: BL2 `64cbe5ffa (linux)`** = et-platform PR #143 (Maxion control, `DM_CMD_MAXION_CTL`) on
   `1aaf55095`; candidate sha256 `c3ee51a637365a744b4941a92fe691cdb95a95c79a1fed51e35d5802a123a3d2`.
-  Single-card test suite passed (session 2026-12-17). Boot log on ttyUSB1 confirms
-  `GIT version: 64cbe5ffa (linux)`, boot counters 1/1, `SP Device Ready!`. It also prints
-  `Error programming Maxion Core PLL` (Maxion core PLL left in bypass; stub still boots) - open item.
-  Each reset logs one Critical `SP Runtime Error ... Count Beyond Threshold: 1` event in dmesg.
-- Passive bank: the previous firmware (thermal v2, BL2 `89e1b4f`), not read back.
-- **Outbound OTA from the PR #143 build: unproven.** Next session: OTA the base back (AGENTS.md section 6),
-  verify, then decide which build stays.
+  Single-card test suite passed (session 2026-12-17).
+- **Passive bank: BL2 `89e1b4f (production)`**, the base image above (the OTA round trip
+  PR #143 -> upstream linux -> production -> PR #143 on 2026-12-17 worked; outbound OTA is proven).
+- It is the only lab card running a **linux** BL2, the only one that powers and clocks the Maxion, and so
+  the only one that prints Maxion messages. About half of its boots print `Error programming Maxion Core
+  PLL` plus one Critical `SP Runtime Error` event. On exactly those boots the Maxion runs; on the others it
+  does not (see "Maxion PLL" in the 2026-12-17 session). Check with `et-maxion status` after every reset.
 - Users: services `etsoc1-demo` and `etsoc1-chatbot` hold the card; stop before, start after.
 - After every card reset, re-apply the clock/TDP guard and check it prints `setting ...` then
   `verified minion=600MHz noc=400MHz tdp=0W`. Its success marker is keyed to the *host* boot, so a card reset
@@ -59,12 +59,15 @@ A local build of et-platform `89e1b4f` (production) reproduces its loaded bytes 
 ## aifoundry2 card0  (as of 2026-12-17 13:54 local)
 
 - PCI `0000:02:00.0`, devnum 0, `/dev/et0_mgmt`, Gen4 x8, 32 GB, PMIC 1.5.0 `e722`.
-- Running BL2 `89e1b4f (production)` (thermal v2, from the SP console), boot counters 13/13. Base image
+- Running BL2 `89e1b4f (production)` (thermal v2, from the SP console). Base image
   `/root/et-firmware/flash-thermal-aifoundry2-card0.bin`.
 - Users: GitHub Actions runner `actions.runner.aifoundry-org-hf-hackathon.aifoundry2-et-soc1` (check no
   `Runner.Worker` is running, then stop the service for the window); `et-usaged` logs holders. No clock guard.
 - Warm reset 2026-12-17 13:53 via `et-reset 0`: back in <1 s at Gen4 x8; one correctable AER RxErr on root
-  port `00:01.1` during the reset; no SP runtime error event (unlike the PR #143 build on aifoundry3).
+  port `00:01.1` during the reset; no SP runtime error event.
+- 2026-12-17 14:23-14:26: OTA to upstream `89e1b4f (linux)` (`c9d0de93...`), reset, then OTA back to
+  the base and reset; both OTAs skipped the PMIC, both resets fine. Active bank: production `89e1b4f`;
+  **passive bank now holds that upstream linux build**.
 - History: on 2026-10-08 a warm reset after OTA did not re-enumerate and needed a cold power cycle; resets on
   2026-10-10 and 2026-12-17 were fine. Ran hot once (71-74 C idle), later ~47 C.
 - Serial consoles (connected 2026-12-17): FT4232H on host USB port `1-5`, 115200 8N1. An older FT232R

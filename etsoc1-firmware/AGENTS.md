@@ -220,6 +220,13 @@ afterwards (same candidate file, same checks).
 - Telemetry tools and management commands share a single-open node; stop monitors before maintenance.
 - PVT telemetry v1 and v2 share the command but not the temperature encoding; match host and firmware.
 - A disk-full build VM silently corrupts builds and artifacts; check `df` before building.
+- `et-reset` refuses ("cannot read the kernel log") when the last kernel message is a multi-line event
+  (the card's `Error Event Detected` blocks). Write a line first: `echo "reset card N" > /dev/kmsg`.
+- Linux-variant BL2 builds from a fresh cmake tree fail with `maxion_bootrom.h: No such file` on
+  `89e1b4f`/`1aaf55095`: build target `maxion_boot_rom` first (missing dependency; PR #143 fixes it).
+- With `RT_ERROR_THRESHOLD 0` every `LOG_LEVEL_ERROR` line in BL2 raises a Critical `SP Runtime Error`
+  event (`Count Beyond Threshold: n` = errors since boot). An unsupported management command (e.g.
+  `et-maxion` against a BL2 without command 75) is enough to raise one.
 - `scp` of several remote files: quote the remote brace list or loop; `{a,b}` is expanded locally.
 - aifoundry3's SSH sessions run in a mount namespace with read-only `/run` and parts of root; write logs
   under `/root` and do not try to remount.
