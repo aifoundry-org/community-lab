@@ -11,8 +11,11 @@ Each host keeps its cards' known-good full images in `/root/et-firmware/flash-th
 | Image | sha256 | SP_BL2 | Notes |
 |---|---|---|---|
 | aifoundry2 card0, aifoundry3 card0 | `a70243b843138b3b27697d8aecea1946e73a07c0dfdd43471566693110fff3cb` | `89e1b4f (production)` | SP_BL1 `836a4ab`; Minions `836a4ab-dirty`; PMIC_FW_S0 = S1 = 1.5.0 `e7229d72`, linked 0x2000, boards 0 |
-| aifoundry1 card1 | `18e331684bff0015dad7eac58190eee7f2a8e43a7aecf6b882a90f51b3f2b434` | not re-inspected | different PMIC family (1.3.0) |
-| aifoundry1 card0 | `cbcd3aba16f5780609c76842669856ff851d1890e385d3e6fd4ab5614d1b4c47` | not re-inspected | |
+| aifoundry1 card0 | `cbcd3aba16f5780609c76842669856ff851d1890e385d3e6fd4ab5614d1b4c47` | `89e1b4f (production)` | SP_BL1 `836a4ab`; PMIC_FW_S0 = S1 = 1.6.1 `46e4c531-dirty` |
+| aifoundry1 card1 | `18e331684bff0015dad7eac58190eee7f2a8e43a7aecf6b882a90f51b3f2b434` | `89e1b4f (production)` | SP_BL1 `836a4ab`; PMIC_FW_S0 = S1 = 1.3.0 `d77fc59e` (older PMIC family) |
+
+Each card needs its own base: the PMIC blobs differ, and an OTA only skips the PMIC when the blob's hash
+matches the PMIC the card runs.
 
 The fleet's BL2 ELF for `89e1b4f` has sha256 `d2f0be53d4c88dc26207e9fb2bd0088e827d88f9d4b402063210fd80c8f0ec92`.
 A local build of et-platform `89e1b4f` (production) reproduces its loaded bytes exactly (`etfw.py repro` OK,
@@ -38,7 +41,7 @@ A local build of et-platform `89e1b4f` (production) reproduces its loaded bytes 
   `verified minion=600MHz noc=400MHz tdp=0W`. Its success marker is keyed to the *host* boot, so a card reset
   does not invalidate it: reusing a marker path just prints `verified from boot marker` and changes nothing
   (seen 2026-12-17 13:49). Use a fresh marker path every time:
-  `flock -n /run/lock/etsoc-shire0.lock env ET_BOARD_CLOCK_MARKER=/tmp/et-board-clock-guard.$(date +%s).ok /usr/local/sbin/configure-et-board-clock`
+  `flock -w 60 /run/lock/etsoc-shire0.lock env ET_BOARD_CLOCK_MARKER=/tmp/et-board-clock-guard.$(date +%s).ok /usr/local/sbin/configure-et-board-clock`
 - Serial consoles (connected 2026-12-17): FT4232H (no USB serial number) on host USB port `1-5`, 115200 8N1,
   no flow control. Stable names `/dev/serial/by-path/pci-0000:00:14.0-usb-0:5:1.<i>-port0`:
 
@@ -67,9 +70,8 @@ A local build of et-platform `89e1b4f` (production) reproduces its loaded bytes 
   `Runner.Worker` is running, then stop the service for the window); `et-usaged` logs holders. No clock guard.
 - Warm reset 2026-12-17 13:53 via `et-reset 0`: back in <1 s at Gen4 x8; one correctable AER RxErr on root
   port `00:01.1` during the reset; no SP runtime error event.
-- 2026-12-17 14:23-14:26: OTA to upstream `89e1b4f (linux)` (`c9d0de93...`), reset, then OTA back to
-  the base and reset; both OTAs skipped the PMIC, both resets fine. Active bank: production `89e1b4f`;
-  **passive bank now holds that upstream linux build**.
+- 2026-12-17: four OTAs (upstream linux, production, rail fix, production), every one skipped the PMIC and
+  every reset was fine.
 - History: on 2026-10-08 a warm reset after OTA did not re-enumerate and needed a cold power cycle; resets on
   2026-10-10 and 2026-12-17 were fine. Ran hot once (71-74 C idle), later ~47 C.
 - Serial consoles (connected 2026-12-17): FT4232H on host USB port `1-5`, 115200 8N1. An older FT232R
@@ -83,11 +85,10 @@ A local build of et-platform `89e1b4f` (production) reproduces its loaded bytes 
 - Both cards: active bank = their `/root/et-firmware/flash-thermal-aifoundry1-card<N>.bin` (restored
   16:26/16:28), passive bank = the Maxion rail fix `275d41aff (linux)` composed on that card's base
   (card0 `3e5738a0...`, card1 `72046ffb...`), each booted once fine (stub alive).
-
 - card0 `0000:01:00.0` devnum 0 `/dev/et0_mgmt`, 32 GB, PMIC 1.6.1 `46e4`, BL2 `89e1b4f (production)`, boot
   counters 10/10 (SP console). Overheats under load, watch temperature.
-- card1 `0000:02:00.0` devnum 1 `/dev/et1_mgmt`, 16 GB, PMIC 1.3.0 `d77f`; Linux/Maxion layouts that assume
-  32 GB do not fit. No serial console yet.
+- card1 `0000:02:00.0` devnum 1 `/dev/et1_mgmt`, 16 GB, PMIC 1.3.0 `d77f`. The linux BL2 and the Maxion stub
+  run fine on it; Maxion payload layouts that assume 32 GB of DRAM do not fit. No serial console yet.
 - The stock `dev_mngt_service` opens both cards' nodes whatever `-n` says: quiesce and lock **both** cards
   (`et-reset` takes both locks itself).
 - Users: GitHub Actions runner `actions.runner.nekkoai-hf-hackathon.aifoundry1-et-soc1` (stop it for the

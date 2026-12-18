@@ -2,7 +2,8 @@
 
 This covers rebuilding the service-processor BL2 (SP_BL2) firmware and installing it over the air (OTA) on the
 lab's PCIe ET-SoC-1 cards, from source checkout to a tested card. It was rewritten after the first fully
-documented end-to-end run (aifoundry3 card0, 2026-12-17).
+documented end-to-end run (aifoundry3 card0, 2026-12-17) and updated after the same day's work on all lab
+cards.
 Facts are marked **proven** (observed on a card), **source** (read in et-platform code) or **unproven**.
 Per-card facts and known-good image pins live in [cards.md](cards.md). Update both after every deployment.
 
@@ -23,8 +24,10 @@ Each rule is here because breaking it has cost a card, a day or someone else's j
 4. **Lab BL2 variants are `production` and `linux` only.** `fast-boot`, `testframework` and `mdi_enabled`
    change what BL2 loads or serves and can leave a card without a working update path.
 5. **Quiesce, then lock.** Stop the host's services that use the card, check nothing holds `/dev/et*` (`et-who
-   --check` where installed, or `fuser`/`lsof`), and run every management command under
-   `flock -n /run/lock/etsoc-shire<N>.lock`. Never `kill -9` a process holding a card node; it can wedge the driver.
+   --check` where installed, or `fuser`/`lsof`; run it *before* taking the lock, it counts your own lock as a
+   holder), and run every management command under `flock -w 60 /run/lock/etsoc-shire<N>.lock`. Polling
+   monitors open the node whenever the lock is free, so hold the lock across a multi-command sequence and wait
+   a few seconds for their last open to close. Never `kill -9` a process holding a card node; it can wedge the driver.
 6. **One OTA, then look.** If an OTA returns non-zero or times out, read the trace (section 5) before doing
    anything else. A second OTA before reset writes the *same* passive bank again; a blind retry destroys evidence.
 7. **Never send `DM_CMD_MM_RESET`** (or run tests that do) on fleet cards: it wedges the Master Minion; the fix is
@@ -149,11 +152,11 @@ know who can power-cycle the host if the card does not come back (cards.md), and
    cd "$D" || exit 1
    [ "$(cat /sys/bus/pci/devices/$BDF/devnum)" = "$N" ] && [ -e /dev/et${N}_mgmt ] || { echo wrong card; exit 1; }
    echo "<candidate sha256>  candidate.bin" | sha256sum -c || exit 1
-   flock -n /run/lock/etsoc-shire$N.lock timeout 420 /opt/et/bin/dev_mngt_service \
+   flock -w 60 /run/lock/etsoc-shire$N.lock timeout 420 /opt/et/bin/dev_mngt_service \
      -m DM_CMD_SET_FIRMWARE_UPDATE -n $N -i "$D/candidate.bin" > ota.log 2>&1
    rc=$?; echo $rc > ota.exit; exit $rc
    EOF2
-   chmod 700 ota.sh && systemd-run --unit=et-ota-$(date +%H%M%S) --wait --collect "$PWD/ota.sh"
+   chmod 700 ota.sh && systemd-run --unit=et-ota-$(date +%H%M%S) --wait --collect -p WorkingDirectory="$PWD" "$PWD/ota.sh"
    ```
    Success: exit 0, `Service request succeeded`, ~16 s device latency. If SSH dropped, find the outcome with
    `journalctl -u et-ota-*` and `ota.exit`; a missing `ota.exit` means the unit was killed or is still running.
@@ -170,7 +173,10 @@ know who can power-cycle the host if the card does not come back (cards.md), and
    says it is already done is not verification (aifoundry3's clock guard skipped after a card reset).
 8. **Identity**: prove the new BL2 runs. If the card has serial consoles (cards.md), capture them across the
    reset: the SP console prints `GIT version: <hash> (<variant>)` at boot, which settles it. Otherwise use
-   a command or string only this build has (for the PR 143 build, `et-maxion status`, i.e. `DM_CMD_MAXION_CTL`; the tool is in et-platform `device-bootloaders/tools/maxion/`).
+   a command only this build has: for linux builds with PR #143, `et-maxion status` (`DM_CMD_MAXION_CTL`, tool in
+   et-platform `device-bootloaders/tools/maxion/`) also shows whether the Maxion stub runs (magic `0xdeadbeef`,
+   4 harts). Linux builds with the rail fix print `MAXION rail: requested 850 mV ... readback 850 mV` on the SP
+   console; a lower value means the Maxion clocks will not work.
    A feature check tells old from new, not one new build from another; say which you proved. After reset the
    BAR0 log window may hold only a line or two, without the `GIT version` line; that is not a failure.
 9. **Tests**, under the lock, one at a time, always with `--mode=pcie` (without it some run on the simulator and
@@ -210,6 +216,10 @@ afterwards (same candidate file, same checks).
   power cycle). A cold power cycle needs the host owner. If the card answers nothing after that, it needs the
   bench SPI programmer; stop and hand over with all logs.
 - **Driver wedged / node held forever**: do not `kill -9`; stop the owning service cleanly or ask the host owner.
+- **SP stops answering management commands but the card is still on PCIe** (seen once, from a Maxion clock
+  experiment): on the PMIC console (cards.md) send `rsoc` (SoC reset, the console's own command), then one PCI
+  remove + rescan of the BDF, then a normal `et-reset <N>` to resync the host queues. Only with a serial console
+  wired to that card; otherwise it needs the host owner's cold power cycle.
 - **Tests fail after a good OTA**: compare with the baselines above before blaming the build (the D2D tests
   need two cards). A heap-corruption abort in dma_errors has been seen on known-good firmware: check `dmesg`
   and that the card still answers before rerunning it once. Roll back (section 6) if the card is someone's daily driver.
@@ -230,6 +240,12 @@ afterwards (same candidate file, same checks).
 - Maxion (linux BL2): check the rail before blaming PLLs or clocks. BL2 before the fix set it from VMIN LUT
   point 0 (600 mV) for a 933/1000 MHz target; at 600 mV PLL lock is random and the boot RAM corrupts.
 - `systemd-run` starts in `/`: pass `-p WorkingDirectory=...` or absolute paths.
+- SP runtime logs (OTA progress, command errors) go to the BAR0 trace (`etfw.py trace`), not to the SP serial
+  console, which only shows the boot.
+- `et-reset` ends with "next: a short test kernel ... shows whether the Master Minion takes work again": advice,
+  not an error. A management CLI that had the node open across the reset may abort; harmless.
+- A card-clock guard that reports "verified from boot marker" did nothing (aifoundry3, cards.md): use a fresh
+  marker path after every card reset.
 - `scp` of several remote files: quote the remote brace list or loop; `{a,b}` is expanded locally.
 - aifoundry3's SSH sessions run in a mount namespace with read-only `/run` and parts of root; write logs
   under `/root` and do not try to remount.
