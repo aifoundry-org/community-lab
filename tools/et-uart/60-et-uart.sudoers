@@ -1,0 +1,4 @@
+# /etc/sudoers.d/60-et-uart -- installed by community-lab tools/et-uart/install.sh
+# Every account may read the serial consoles as the et-uart service user. et-uart itself refuses start, stop,
+# restart and send (typing into a UART) unless the caller is root.
+ALL ALL=(et-uart) NOPASSWD: /usr/local/bin/et-uart

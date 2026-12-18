@@ -54,9 +54,9 @@ A local build of et-platform `89e1b4f` (production) reproduces its loaded bytes 
   | 2 | ttyUSB2 | Master Minion dispatcher | MM boot (`MM_READY`) |
   | 3 | ttyUSB3 | Maxion (PR #143 boot stub prints hart 0 ID line) | Maxion boot |
 
-  Capture all four *before* a reset (`stty -F /dev/ttyUSB<i> 115200 cs8 -cstopb -parenb -crtscts clocal raw
-  -echo -hupcl; timeout 75 cat /dev/ttyUSB<i> > usb<i>.log &`). Read-only capture changes nothing on the card;
-  do not type into ttyUSB0 (PMIC console accepts commands, including reboot).
+  Since 2026-12-18 the `et-uart` service captures all four on every host (README, *Serial consoles*):
+  `et-uart mark <m>` before a reset, `et-uart show card0-sp --since <m>` after. Do not open the ttys yourself
+  (it steals bytes from the service); do not type into the PMIC console (it accepts commands, including reboot).
 - Host: Ubuntu 24.04, kernel 7.0.0-44-generic; SSH runs in a namespace with read-only `/run`; logs under
   `/root`. Has `et-reset` and `et-who`. Normal temperature under tests: ~47 C.
 

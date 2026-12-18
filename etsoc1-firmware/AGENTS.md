@@ -173,8 +173,8 @@ know who can power-cycle the host if the card does not come back (cards.md), and
    link (`lspci -s <BDF> -vv | grep LnkSta`: 16GT/s x8). If it does not come back, do not loop; see section 7.
 7. **Card-specific post-reset duties** (cards.md), then verify they took effect on the card. A guard that
    says it is already done is not verification (aifoundry3's clock guard skipped after a card reset).
-8. **Identity**: prove the new BL2 runs. If the card has serial consoles (cards.md), capture them across the
-   reset: the SP console prints `GIT version: <hash> (<variant>)` at boot, which settles it. Otherwise use
+8. **Identity**: prove the new BL2 runs. If the card has serial consoles (cards.md), `et-uart mark` before the
+   reset and `et-uart show card0-sp --since <mark>` after it (README, *Serial consoles*): the SP console prints `GIT version: <hash> (<variant>)` at boot, which settles it. Otherwise use
    a command only this build has: for linux builds with PR #143, `et-maxion status` (`DM_CMD_MAXION_CTL`, tool in
    et-platform `device-bootloaders/tools/maxion/`) also shows whether the Maxion stub runs (magic `0xdeadbeef`,
    4 harts). Linux builds with the rail fix print `MAXION rail: requested 850 mV ... readback 850 mV` on the SP

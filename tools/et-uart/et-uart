@@ -1,0 +1,438 @@
+#!/usr/bin/python3 -I
+"""et-uart: keep this host's serial consoles in tmux, readable by everyone, owned by nobody.
+
+One tmux session per console, on a private tmux server that runs as the `et-uart` service user. Each session
+runs a reader that holds its UART open in exclusive mode (TIOCEXCL), so no other non-root process can open it
+and steal bytes. tmux's scrollback (history-limit lines per console) is the only record: old lines drop
+off, nothing is written to disk.
+
+  et-uart status                       consoles, devices, state, lines held
+  et-uart show NAME [-n N] [--since TEXT]
+                                       print a console's scrollback (or the last N lines, or what came after
+                                       the last mark containing TEXT)
+  et-uart mark [-c NAME] TEXT          put a timestamped mark line into every console (or one)
+  et-uart wait NAME REGEX [--since TEXT] [--timeout S]
+                                       wait until a line matching REGEX appears (after a fresh mark, or after
+                                       the last mark containing TEXT); print it; exit 1 on timeout
+  et-uart attach [NAME]                watch a console live, read-only (prefix ( / ) switch consoles,
+                                       prefix d detaches)
+  et-uart detect                       the consoles this host would capture
+  et-uart send NAME TEXT               root only: type TEXT and Enter into the UART (PMIC: commands act!)
+  et-uart start | stop | restart       root only (systemctl et-uart when installed)
+
+Any user may run the read commands: they go through `sudo -u et-uart` (see sudoers in this directory).
+Consoles come from /etc/et-uart.conf (lines `NAME DEVICE [BAUD]`), or, without it, from the one FTDI FT4232H
+("Quad RS232-HS") adapter on the host: interfaces 0..3 = card0-pmic, card0-sp, card0-mm, card0-maxion.
+"""
+import argparse, codecs, errno, fcntl, os, pwd, re, select, shlex, subprocess, sys, termios, time
+
+SELF = os.path.realpath(__file__)
+SOCK = os.environ.get("ET_UART_SOCKET", "/run/et-uart/tmux.sock")
+CONF = os.environ.get("ET_UART_CONF", "/etc/et-uart.conf")
+SVC_USER = os.environ.get("ET_UART_USER", "et-uart")
+UNIT = "et-uart.service"
+PRIVATE_TMUX = "/usr/local/lib/et-uart/tmux"        # install.sh puts Ubuntu's tmux here when only a snap exists
+HISTORY = 50000
+ROLES = ("pmic", "sp", "mm", "maxion")
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+MARK_TAG = "[et-uart "
+BAUDS = {9600: termios.B9600, 19200: termios.B19200, 38400: termios.B38400, 57600: termios.B57600,
+         115200: termios.B115200, 230400: termios.B230400, 460800: termios.B460800, 921600: termios.B921600}
+PRIVILEGED = ("start", "stop", "restart", "send", "_read")
+
+
+def die(msg, code=2):
+    print(f"et-uart: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def now(fmt="%Y-%m-%d %H:%M:%S"):
+    return time.strftime(fmt)
+
+
+# ---------------------------------------------------------------- consoles
+
+def readfile(path):
+    with open(path) as f:
+        return f.read().strip()
+
+
+def detect(sys_class_tty="/sys/class/tty", by_path="/dev/serial/by-path"):
+    """[(name, device)] for the single FT4232H on the host, by stable by-path names; [] if none or several."""
+    quads = {}
+    try:
+        names = sorted(os.listdir(by_path))
+    except OSError:
+        return []
+    for n in names:
+        if "-usbv2-" in n or not n.endswith("-port0"):
+            continue
+        link = os.path.join(by_path, n)
+        tty = os.path.basename(os.path.realpath(link))
+        port = os.path.realpath(os.path.join(sys_class_tty, tty, "device"))
+        intf, usbdev = os.path.dirname(port), os.path.dirname(os.path.dirname(port))
+        try:
+            product = readfile(os.path.join(usbdev, "product"))
+            ifnum = int(readfile(os.path.join(intf, "bInterfaceNumber")), 16)
+        except (OSError, ValueError):
+            continue
+        if product == "Quad RS232-HS" and ifnum < len(ROLES):
+            quads.setdefault(usbdev, {})[ifnum] = link
+    if len(quads) != 1:
+        return []
+    (ports,) = quads.values()
+    return [(f"card0-{ROLES[i]}", ports[i]) for i in sorted(ports)]
+
+
+def parse_conf(text):
+    out = []
+    for i, line in enumerate(text.splitlines(), 1):
+        line = line.split("#", 1)[0].split()
+        if not line:
+            continue
+        if len(line) not in (2, 3) or not NAME_RE.match(line[0]) or not line[1].startswith("/dev/"):
+            raise ValueError(f"line {i}: want NAME /dev/DEVICE [BAUD]")
+        baud = int(line[2]) if len(line) == 3 else 115200
+        if baud not in BAUDS:
+            raise ValueError(f"line {i}: unsupported baud {baud}")
+        out.append((line[0], line[1], baud))
+    if len({c[0] for c in out}) != len(out):
+        raise ValueError("duplicate console name")
+    return out
+
+
+def consoles():
+    if os.path.exists(CONF):
+        try:
+            return parse_conf(readfile(CONF))
+        except ValueError as e:
+            die(f"{CONF}: {e}")
+    return [(n, d, 115200) for n, d in detect()]
+
+
+# ---------------------------------------------------------------- the reader (runs in each tmux session)
+
+class Cleaner:
+    """UART bytes -> text that is safe to show: UTF-8 (bad bytes replaced), CR dropped, other control
+    characters in caret notation, an optional HH:MM:SS.mmm stamp at the start of each line."""
+
+    def __init__(self, stamp=True, clock=None):
+        self.dec = codecs.getincrementaldecoder("utf-8")("replace")
+        self.bol, self.stamp = True, stamp
+        self.clock = clock or (lambda: time.strftime("%H:%M:%S") + ".%03d " % (time.time() % 1 * 1000))
+
+    def feed(self, data):
+        out = []
+        for ch in self.dec.decode(data):
+            o = ord(ch)
+            if ch == "\r":
+                continue
+            if self.bol and self.stamp and ch != "\n":
+                out.append(self.clock())
+            if ch == "\n" or ch == "\t":
+                out.append(ch)
+            elif o < 0x20 or o == 0x7F:
+                out.append("^" + chr(o ^ 0x40))
+            elif 0x80 <= o < 0xA0:
+                out.append("?")
+            else:
+                out.append(ch)
+            self.bol = ch == "\n"
+        return "".join(out)
+
+    def line(self, text):
+        """A whole line of our own (status, mark), always starting at the beginning of a line."""
+        s = ("" if self.bol else "\n") + f"{MARK_TAG}{now()}] {text}\n"
+        self.bol = True
+        return s
+
+
+def configure(fd, baud):
+    a = termios.tcgetattr(fd)
+    a[0] = termios.IGNBRK                                        # iflag
+    a[1] = 0                                                     # oflag
+    a[2] = termios.CS8 | termios.CREAD | termios.CLOCAL         # cflag: 8N1, no modem lines, no HUPCL
+    a[3] = 0                                                     # lflag: raw
+    a[4] = a[5] = BAUDS[baud]
+    a[6][termios.VMIN], a[6][termios.VTIME] = 1, 0
+    termios.tcsetattr(fd, termios.TCSANOW, a)
+
+
+def reader(name, dev, baud, stamp=True, retry=2.0):
+    out = sys.stdout
+    c = Cleaner(stamp)
+    def put(s):
+        out.write(s); out.flush()
+    def title(s):
+        put(f"\033]2;{s}\033\\")
+    try:                                    # the pane's own input: no echo; each line typed becomes a mark
+        a = termios.tcgetattr(0); a[3] &= ~termios.ECHO; termios.tcsetattr(0, termios.TCSANOW, a)
+    except termios.error:
+        pass
+    pending = b""
+    def stdin_ready():
+        nonlocal pending
+        data = os.read(0, 4096)
+        if not data:
+            sys.exit(0)
+        pending += data
+        while b"\n" in pending:
+            ln, pending = pending.split(b"\n", 1)
+            text = "".join(ch for ch in ln.decode("utf-8", "replace") if ch.isprintable())[:200]
+            if text:
+                put(c.line(f"mark: {text}"))
+    put(c.line(f"{name}: reader started for {dev} ({baud} 8N1)"))
+    while True:
+        try:
+            fd = os.open(dev, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        except OSError as e:
+            title(f"{name}: {dev} {e.strerror}")
+            put(c.line(f"cannot open {dev}: {e.strerror}; retrying"))
+            fd = None
+        if fd is not None:
+            try:
+                fcntl.ioctl(fd, termios.TIOCEXCL)
+                configure(fd, baud)
+            except OSError as e:
+                put(c.line(f"cannot set up {dev}: {e.strerror}; retrying"))
+                os.close(fd); fd = None
+        if fd is None:
+            end = time.time() + retry * 5
+            while time.time() < end:
+                if select.select([0], [], [], max(0, end - time.time()))[0]:
+                    stdin_ready()
+            continue
+        real = os.path.realpath(dev)
+        title(f"{name}: {real} open")
+        put(c.line(f"{name}: reading {dev} -> {real}"))
+        while True:
+            r = select.select([fd, 0], [], [])[0]
+            if 0 in r:
+                stdin_ready()
+            if fd in r:
+                try:
+                    data = os.read(fd, 4096)
+                except OSError as e:
+                    if e.errno in (errno.EAGAIN, errno.EINTR):
+                        continue
+                    put(c.line(f"{name}: read error: {e.strerror}; reopening"))
+                    break
+                if not data:
+                    put(c.line(f"{name}: device closed; reopening"))
+                    break
+                put(c.feed(data))
+        os.close(fd)
+        title(f"{name}: {dev} closed")
+        time.sleep(retry)
+
+
+# ---------------------------------------------------------------- tmux
+
+def tmux_bin():
+    """The tmux to use: $ET_UART_TMUX, our private copy, else the distribution's. Never a snap: snaps cannot
+    start inside the service's sandbox, and every client must be the server's version."""
+    for t in (os.environ.get("ET_UART_TMUX"), PRIVATE_TMUX, "/usr/bin/tmux"):
+        if t and os.access(t, os.X_OK):
+            return t
+    die("no usable tmux: install the tmux package or run install.sh (snap tmux cannot run the service)")
+
+
+def tmux(*args, check=True, capture=True):
+    r = subprocess.run([tmux_bin(), "-S", SOCK, *args], capture_output=capture, text=True, stdin=subprocess.DEVNULL)
+    if check and r.returncode:
+        die(f"tmux {args[0]}: {(r.stderr or '').strip() or 'failed'}" + ("" if running() else " (et-uart is not running)"))
+    return r
+
+
+def running():
+    return subprocess.run([tmux_bin(), "-S", SOCK, "has-session"], capture_output=True,
+                          stdin=subprocess.DEVNULL).returncode == 0
+
+
+def sessions():
+    r = tmux("list-sessions", "-F", "#{session_name}", check=False)
+    return r.stdout.split() if r.returncode == 0 else []
+
+
+def need(name):
+    if not NAME_RE.match(name or "") or name not in sessions():
+        have = " ".join(sessions()) or "(none: is et-uart running?)"
+        die(f"no console {name!r}; consoles: {have}")
+    return name
+
+
+def capture(name):
+    lines = tmux("capture-pane", "-p", "-J", "-S", "-", "-E", "-", "-t", f"={name}:").stdout.split("\n")
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return lines
+
+
+def after_mark(lines, text):
+    """Lines after the last mark line containing text (None if there is no such mark)."""
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i].startswith(MARK_TAG) and "] mark: " in lines[i] and text in lines[i].split("] mark: ", 1)[1]:
+            return lines[i + 1:]
+    return None
+
+
+def caller():
+    return os.environ.get("SUDO_USER") or pwd.getpwuid(os.getuid()).pw_name
+
+
+def start():
+    if running():
+        print("et-uart: already running"); return
+    cons = consoles()
+    if not cons:
+        die(f"no consoles: none detected and no {CONF}")
+    os.makedirs(os.path.dirname(SOCK), exist_ok=True)
+    conf = os.path.join(os.path.dirname(SOCK), "tmux.conf")
+    with open(conf, "w") as f:
+        f.write(f"set -g default-shell /bin/sh\nset -g history-limit {HISTORY}\nset -g default-size 200x50\nset -g remain-on-exit on\n"
+                "set -g status-left '[#S] '\nset -g status-left-length 30\n"
+                "set -g status-right 'et-uart  read-only  prefix ( ) switch, d detach'\n"
+                "set -g status-right-length 60\nset -g mouse off\nset -g exit-empty off\n")
+    for name, dev, baud in cons:
+        cmd = shlex.join([sys.executable, "-I", SELF, "_read", name, dev, str(baud)])
+        args = ["-f", conf] if name == cons[0][0] else []
+        r = subprocess.run([tmux_bin(), "-S", SOCK, *args, "new-session", "-d", "-s", name, "-n", name, cmd],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        if r.returncode:
+            die(f"tmux new-session {name}: {r.stderr.strip()}")
+    pid = tmux("display-message", "-p", "#{pid}").stdout.strip()
+    with open(os.path.join(os.path.dirname(SOCK), "tmux.pid"), "w") as f:
+        f.write(pid + "\n")
+    print(f"et-uart: started {len(cons)} consoles: " + " ".join(c[0] for c in cons))
+
+
+def status():
+    if not running():
+        print("et-uart: not running"); return 1
+    fmt = "#{session_name}\t#{pane_title}\t#{e|+:#{history_size},#{cursor_y}}\t#{?pane_dead,DEAD,ok}\t#{session_attached}"
+    rows = [r.split("\t") for r in tmux("list-panes", "-a", "-F", fmt).stdout.strip().split("\n") if r]
+    print(f"{'console':14} {'lines':>6}  {'viewers':>7}  state")
+    for name, title, hist, dead, att in rows:
+        print(f"{name:14} {hist:>6}  {att:>7}  {dead}  {title}")
+    return 0
+
+
+def mark(names, text):
+    text = "".join(ch for ch in text if ch.isprintable())[:160]
+    for n in names:
+        tmux("send-keys", "-t", f"={n}:", "-l", f"{caller()}: {text}")
+        tmux("send-keys", "-t", f"={n}:", "Enter")
+
+
+def wait(name, regex, since, timeout):
+    rx = re.compile(regex)
+    if since is None:
+        since = f"wait-{os.getpid()}-{int(time.time())}"
+        mark([name], since)
+    end = time.time() + timeout
+    while True:
+        lines = after_mark(capture(name), since)
+        for ln in lines or []:
+            if rx.search(ln):
+                print(ln); return 0
+        if time.time() >= end:
+            print(f"et-uart: no line matching {regex!r} in {name} within {timeout:g} s", file=sys.stderr)
+            return 1
+        time.sleep(0.3)
+
+
+def send(name, text):
+    dev = {n: d for n, d, _ in consoles()}.get(name) or die(f"no console {name!r}")
+    run_as_service(["mark", "-c", name, f"send: {text}"], wait=True)
+    fd = os.open(dev, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)    # root may open past TIOCEXCL
+    try:
+        os.write(fd, text.encode() + b"\r")
+    finally:
+        os.close(fd)
+
+
+# ---------------------------------------------------------------- privileges
+
+def run_as_service(argv, wait=False):
+    """Run et-uart ARGV as the service user (root: runuser; others: sudo -n -u et-uart)."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SUDO_")}
+    if os.geteuid() == 0:
+        env["SUDO_USER"] = os.environ.get("SUDO_USER", "root")     # names who marks, still privileged
+        env["SUDO_UID"] = "0"
+        cmd = ["runuser", "-u", SVC_USER, "--", sys.executable, "-I", SELF, *argv]
+    else:
+        cmd = ["sudo", "-n", "-u", SVC_USER, SELF, *argv]
+    if wait:
+        return subprocess.run(cmd, env=env).returncode
+    os.execvpe(cmd[0], cmd, env)
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    ap = argparse.ArgumentParser(prog="et-uart", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status"); sub.add_parser("detect")
+    p = sub.add_parser("show"); p.add_argument("name"); p.add_argument("-n", type=int); p.add_argument("--since")
+    p = sub.add_parser("mark"); p.add_argument("-c", dest="name"); p.add_argument("text", nargs="+")
+    p = sub.add_parser("wait"); p.add_argument("name"); p.add_argument("regex"); p.add_argument("--since")
+    p.add_argument("--timeout", type=float, default=60)
+    p = sub.add_parser("attach"); p.add_argument("name", nargs="?")
+    p = sub.add_parser("send"); p.add_argument("name"); p.add_argument("text")
+    for c in ("start", "stop", "restart"):
+        sub.add_parser(c)
+    p = sub.add_parser("_read"); p.add_argument("name"); p.add_argument("dev"); p.add_argument("baud", type=int)
+    a = ap.parse_args(argv)
+
+    me = pwd.getpwuid(os.geteuid()).pw_name
+    privileged = os.environ.get("SUDO_UID", "0") == "0"
+    if a.cmd == "detect":
+        for n, d, b in consoles():
+            print(f"{n:14} {d}  ({os.path.realpath(d)}, {b})")
+        return 0
+    if a.cmd in ("start", "stop", "restart") and os.geteuid() == 0 and me != SVC_USER:
+        if subprocess.run(["systemctl", "cat", UNIT], capture_output=True).returncode == 0:
+            return subprocess.run(["systemctl", a.cmd, UNIT]).returncode
+    if a.cmd == "send":
+        if os.geteuid() != 0:
+            die("send is for root: it types into the UART")
+        return send(a.name, a.text)
+    if me != SVC_USER:
+        if a.cmd in PRIVILEGED and os.geteuid() != 0:
+            die(f"{a.cmd} is for root")
+        return run_as_service(argv)
+    # from here on we are the service user
+    if a.cmd in PRIVILEGED and not privileged:
+        die(f"{a.cmd} is for root")
+    if a.cmd == "_read":
+        return reader(a.name, a.dev, a.baud)
+    if a.cmd in ("start", "restart"):
+        if a.cmd == "restart" and running():
+            tmux("kill-server", check=False)
+        return start()
+    if a.cmd == "stop":
+        tmux("kill-server", check=False); return 0
+    if a.cmd == "status":
+        return status()
+    if a.cmd == "show":
+        lines = capture(need(a.name))
+        if a.since is not None:
+            lines = after_mark(lines, a.since)
+            if lines is None:
+                die(f"no mark containing {a.since!r} in {a.name}", 1)
+        if a.n:
+            lines = lines[-a.n:]
+        print("\n".join(lines)); return 0
+    if a.cmd == "mark":
+        names = [need(a.name)] if a.name else sessions()
+        mark(names, " ".join(a.text)); return 0
+    if a.cmd == "wait":
+        return wait(need(a.name), a.regex, a.since, a.timeout)
+    if a.cmd == "attach":
+        target = f"={need(a.name)}" if a.name else sessions()[0] if sessions() else die("et-uart is not running")
+        if os.environ.get("TERM", "dumb") in ("", "dumb"):
+            os.environ["TERM"] = "xterm"
+        os.execv(tmux_bin(), ["tmux", "-u", "-S", SOCK, "attach-session", "-r", "-t", target])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

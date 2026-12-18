@@ -30,7 +30,7 @@ Ubuntu 24.04, one Samsung 980 PRO NVMe disk and one or two ET-SoC-1 PCIe cards (
 | **aifoundry3** | i7-11700K (8C/16T), 32 GB | card0 (32 GB, serial consoles) | ET-SoC-1 demo and the ET-Minion ISA chatbot (web apps) |
 
 Each card's four UARTs (PMIC, service processor, Master Minion, Maxion) are wired to a USB serial adapter
-on its host (aifoundry1: card0 only). The per-card details, the firmware in each flash bank and the console
+on its host (aifoundry1: card0 only) and captured by `et-uart` (see *Serial consoles* below). The per-card details, the firmware in each flash bank and the console
 map are in [etsoc1-firmware/cards.md](etsoc1-firmware/cards.md).
 
 The CI runners are GitHub Actions self-hosted runners for the `hf-hackathon` repositories and run jobs on the
@@ -74,11 +74,70 @@ tools for this; their source, install notes and history are in `tools/lab/` of
 - `et-reset N` is a checked reset of one card. Coordinate on Discord first: it kills whatever runs on it.
 - Firmware changes (OTA) follow [etsoc1-firmware/AGENTS.md](etsoc1-firmware/AGENTS.md), no shortcuts.
 
+## Serial consoles: `et-uart`
+
+The cards with serial consoles (card0 on each host) have four UARTs each, on one FTDI FT4232H USB adapter:
+
+| Console | What talks there |
+|---|---|
+| `card0-pmic` | the board's PMIC firmware, a `>` prompt. **It takes commands** (`rsoc`, `reboot`, regulator writes) |
+| `card0-sp` | the service processor's boot: ROM, BL1, BL2 (`GIT version: <hash> (<variant>)`). Its runtime logs go to the BAR0 trace instead |
+| `card0-mm` | the Master Minion firmware (`MM_READY`) |
+| `card0-maxion` | the Maxion cores, when firmware starts them |
+
+On every host the `et-uart` service captures all four all the time, in a tmux server of its own with one session
+per console. The scrollback of that tmux is the record: the last 50 000 lines of each console, oldest dropped
+first, nothing written to disk (a service or host restart starts empty). Each UART line gets the host's local time
+(`HH:MM:SS.mmm`) when it arrives; lines that start with `[et-uart ` are the service's own (reader state, marks).
+
+Any user can read the consoles; nobody needs to own them:
+
+```sh
+et-uart status                                   # consoles, devices, lines held, live viewers
+et-uart show card0-sp -n 40                      # the last 40 lines (no -n: the whole scrollback)
+et-uart attach card0-sp                          # watch live, read-only; prefix ( and ) switch consoles, prefix d detaches
+et-uart mark "my test 3"                         # a timestamped mark line in every console (-c NAME: one)
+et-uart show card0-sp --since "my test 3"        # what came after that mark
+et-uart wait card0-mm MM_READY --timeout 120     # wait for a line matching a regex (after a fresh mark)
+```
+
+Capturing a card reset:
+
+```sh
+m="reset-$(date +%s)"; et-uart mark "$m"
+sudo et-reset 0
+et-uart wait card0-sp 'SP Device Ready' --since "$m" --timeout 90 && et-uart show card0-sp --since "$m"
+```
+
+Rules:
+
+- Do not open `/dev/ttyUSB*` yourself, not even read-only: two readers of one UART each get part of the bytes.
+  The reader holds each UART open in exclusive mode, so other users' opens fail with `Device or resource busy`;
+  root can still open it and would steal bytes, so root must not either. Use `et-uart` instead.
+- Typing into a UART is root's: `sudo et-uart send card0-pmic 'listv'` (marks the console first). On the PMIC
+  console that runs a command on the board's power controller; know what it does before you send it.
+- `attach` is read-only for everyone; the scrollback is only reachable through `show`.
+
+How it works: [tools/et-uart/](tools/et-uart/et-uart) is one stdlib Python script. A systemd unit runs it as the
+unprivileged `et-uart` user (with `dialout` for the UARTs): it starts tmux and one reader per console, which
+opens the UART by its stable `/dev/serial/by-path` name with `TIOCEXCL`, sets 115200 8N1 raw, and writes the
+cleaned-up bytes into its tmux pane (control characters shown as `^X`), reopening the device if it goes away.
+The read commands run as `et-uart` through a sudoers rule that every account has (`et-uart` itself refuses
+`start`, `stop` and `send` unless the caller is root). Consoles come from `/etc/et-uart.conf` (lines
+`NAME DEVICE [BAUD]`) or, without it, from the host's single FT4232H. The BeagleV-Fire console on aifoundry1 and
+the unused FT232R on aifoundry2 are not captured (`bvf-lab` owns the first).
+
+Install or update on a host (root): `tools/et-uart/install.sh` (`--check` compares the installed files,
+`--uninstall` removes everything). Where `tmux` is only a snap (aifoundry2), it unpacks Ubuntu's tmux for
+`et-uart` alone into `/usr/local/lib/et-uart/` and leaves the users' `tmux` as it is. Tests:
+`python3 tools/et-uart/test_et_uart.py` (needs tmux; a pty stands in for the UART).
+
 ## In this repository
 
 - [etsoc1-firmware/](etsoc1-firmware/AGENTS.md): rebuilding and OTA-installing ET-SoC-1 service-processor
   firmware on the lab's cards. Start with its `AGENTS.md`; per-card state is in `cards.md`; `tools/` has the
   offline image tool `etfw.py` and the live PVT monitor `et-pvt-top` (each with a `test_*.py`).
+- [tools/et-uart/](tools/et-uart/et-uart): the serial-console service (above).
 - [AGENTS.md](AGENTS.md): where coding agents start.
 
 ## Related repositories

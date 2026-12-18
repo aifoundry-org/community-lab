@@ -1,0 +1,30 @@
+# /etc/systemd/system/et-uart.service -- installed by community-lab tools/et-uart/install.sh
+[Unit]
+Description=et-uart: the host's serial consoles in a shared tmux (read them with et-uart)
+After=systemd-udevd.service
+Wants=systemd-udevd.service
+
+[Service]
+Type=forking
+User=et-uart
+Group=et-uart
+SupplementaryGroups=dialout
+RuntimeDirectory=et-uart
+RuntimeDirectoryMode=0700
+PIDFile=/run/et-uart/tmux.pid
+ExecStart=/usr/local/bin/et-uart start
+ExecStop=/usr/local/bin/et-uart stop
+Restart=on-failure
+RestartSec=10s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+DevicePolicy=closed
+DeviceAllow=char-ttyUSB rw
+DeviceAllow=char-ttyACM rw
+DeviceAllow=/dev/ptmx rw
+DeviceAllow=char-pts rw
+
+[Install]
+WantedBy=multi-user.target
