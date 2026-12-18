@@ -57,7 +57,7 @@ A local build of et-platform `89e1b4f` (production) reproduces its loaded bytes 
   Capture all four *before* a reset (`stty -F /dev/ttyUSB<i> 115200 cs8 -cstopb -parenb -crtscts clocal raw
   -echo -hupcl; timeout 75 cat /dev/ttyUSB<i> > usb<i>.log &`). Read-only capture changes nothing on the card;
   do not type into ttyUSB0 (PMIC console accepts commands, including reboot).
-- Host: Ubuntu 24.04, kernel 7.0.0-34-generic; SSH runs in a namespace with read-only `/run`; logs under
+- Host: Ubuntu 24.04, kernel 7.0.0-44-generic; SSH runs in a namespace with read-only `/run`; logs under
   `/root`. Has `et-reset` and `et-who`. Normal temperature under tests: ~47 C.
 
 ## aifoundry2 card0  (as of 2026-12-17 16:26 local)
@@ -94,7 +94,7 @@ A local build of et-platform `89e1b4f` (production) reproduces its loaded bytes 
 - Users: GitHub Actions runner `actions.runner.nekkoai-hf-hackathon.aifoundry1-et-soc1` (stop it for the
   window after checking no job runs; `et-lab-health` reports `jobs running`). `et-opens`/`et-usaged` log opens.
 - Serial consoles (connected 2026-12-17): one FT4232H on host USB port `1-5`, wired to **card0 only** (a
-  reset of card1 produced nothing on any port). An older FT232R (serial `A50285BI`, port `1-8`, silent) holds
+  reset of card1 produced nothing on any port). The BeagleV-Fire console, an FT232R (serial `A50285BI`, port `1-8`, used by `bvf-lab`), holds
   `ttyUSB0`, so tty numbers are shifted as on aifoundry2: by-path `usb-0:5:1.<i>` i=0 `ttyUSB1` PMIC,
   i=1 `ttyUSB2` SP, i=2 `ttyUSB3` Master Minion, i=3 `ttyUSB4` Maxion (silent with the production BL2).
 - Warm resets 2026-12-17 13:57 (card0) and 13:58 (card1): both back in <=1 s at Gen4 x8, `et-lab-health`
