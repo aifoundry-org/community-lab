@@ -15,7 +15,7 @@ case "${1:-}" in
 --uninstall)
     systemctl disable --now et-uart 2>/dev/null || true
     for f in $FILES; do rest=${f#*|}; rm -f "${rest%%|*}"; done
-    rm -rf /usr/local/lib/et-uart
+    rm -rf /usr/local/lib/et-uart /etc/modules-load.d/et-uart.conf /etc/udev/rules.d/60-et-uart-usbmon.rules
     systemctl daemon-reload; userdel et-uart 2>/dev/null || true; echo "install.sh: removed"; exit 0 ;;
 "") ;;
 *) echo "usage: install.sh [--check|--uninstall]" >&2; exit 2 ;;
@@ -32,6 +32,12 @@ fi
 visudo -cqf 60-et-uart.sudoers
 getent passwd et-uart >/dev/null || useradd --system --user-group --no-create-home --home-dir /nonexistent \
     --shell /usr/sbin/nologin --comment "et-uart serial console reader" et-uart
+if grep -q '^[^#]*[[:space:]]sniff' /etc/et-uart.conf 2>/dev/null; then
+    # A console in /etc/et-uart.conf is sniffed over usbmon: load usbmon at boot and let et-uart read it.
+    echo usbmon > /etc/modules-load.d/et-uart.conf
+    echo 'SUBSYSTEM=="usbmon", GROUP="et-uart", MODE="0640"' > /etc/udev/rules.d/60-et-uart-usbmon.rules
+    modprobe usbmon; udevadm control --reload; udevadm trigger --subsystem-match=usbmon --action=add; udevadm settle
+fi
 for f in $FILES; do src=${f%%|*}; rest=${f#*|}; dst=${rest%%|*}; mode=${rest#*|}
     install -o root -g root -m "$mode" "$src" "$dst.new" && mv -f "$dst.new" "$dst"; done
 systemctl daemon-reload

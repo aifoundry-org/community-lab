@@ -25,6 +25,7 @@ DeviceAllow=char-ttyUSB rw
 DeviceAllow=char-ttyACM rw
 DeviceAllow=/dev/ptmx rw
 DeviceAllow=char-pts rw
+DeviceAllow=char-usbmon r
 
 [Install]
 WantedBy=multi-user.target

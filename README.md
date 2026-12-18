@@ -43,8 +43,8 @@ U54 RV64GC application cores plus an E51 monitor core, 2 GB LPDDR4 and an FPGA f
 **aifoundry1**. Its serial console is aifoundry1's FT232R USB adapter (`/dev/ttyUSB0`, serial `A50285BI`), and
 it is on the lab's wired network at `10.45.0.60`. The `bvf-lab` agent on aifoundry1 drives it: it boots kernels
 submitted to it (mainly [9front](https://github.com/aifoundry-org/9front)), runs the userland tests and can
-power-cycle the board back into Linux. Do not grab the console or reboot the board while the agent has a job;
-ask on Discord first.
+power-cycle the board back into Linux. Read its console with `et-uart show bvf` / `et-uart attach bvf` (below);
+do not open the tty or reboot the board while the agent has a job, and ask on Discord first.
 
 ### Networks
 
@@ -84,8 +84,9 @@ The cards with serial consoles (card0 on each host) have four UARTs each, on one
 | `card0-sp` | the service processor's boot: ROM, BL1, BL2 (`GIT version: <hash> (<variant>)`). Its runtime logs go to the BAR0 trace instead |
 | `card0-mm` | the Master Minion firmware (`MM_READY`) |
 | `card0-maxion` | the Maxion cores, when firmware starts them |
+| `bvf` | aifoundry1 only: the BeagleV-Fire console (HSS, U-Boot, the kernel `bvf-lab` boots) |
 
-On every host the `et-uart` service captures all four all the time, in a tmux server of its own with one session
+On every host the `et-uart` service captures them all the time, in a tmux server of its own with one session
 per console. The scrollback of that tmux is the record: the last 50 000 lines of each console, oldest dropped
 first, nothing written to disk (a service or host restart starts empty). Each UART line gets the host's local time
 (`HH:MM:SS.mmm`) when it arrives; lines that start with `[et-uart ` are the service's own (reader state, marks).
@@ -124,11 +125,18 @@ opens the UART by its stable `/dev/serial/by-path` name with `TIOCEXCL`, sets 11
 cleaned-up bytes into its tmux pane (control characters shown as `^X`), reopening the device if it goes away.
 The read commands run as `et-uart` through a sudoers rule that every account has (`et-uart` itself refuses
 `start`, `stop` and `send` unless the caller is root). Consoles come from `/etc/et-uart.conf` (lines
-`NAME DEVICE [BAUD]`) or, without it, from the host's single FT4232H. The BeagleV-Fire console on aifoundry1 and
-the unused FT232R on aifoundry2 are not captured (`bvf-lab` owns the first).
+`NAME DEVICE [BAUD|sniff]`) or, without it, from the host's single FT4232H (the unused FT232R on aifoundry2 is
+not captured).
+
+`bvf` is different: `bvf-lab` owns that tty and talks to the board through it, so `et-uart` must not open it.
+Its line in aifoundry1's `/etc/et-uart.conf` ([copy](tools/et-uart/aifoundry1.et-uart.conf)) says `sniff`: the reader takes the adapter's received USB transfers
+from usbmon (`/dev/usbmon1`, readable by the `et-uart` group only) and strips the FTDI status bytes, which
+leaves `bvf-lab` every byte. It shows only what the board sends (the board echoes what `bvf-lab` types), and
+only while `bvf-lab` holds the tty open. `send bvf` is refused: type through `bvf-lab`.
 
 Install or update on a host (root): `tools/et-uart/install.sh` (`--check` compares the installed files,
-`--uninstall` removes everything). Where `tmux` is only a snap (aifoundry2), it unpacks Ubuntu's tmux for
+`--uninstall` removes everything); with a `sniff` console in `/etc/et-uart.conf` it also loads usbmon at boot
+and gives its devices to the `et-uart` group. Where `tmux` is only a snap (aifoundry2), it unpacks Ubuntu's tmux for
 `et-uart` alone into `/usr/local/lib/et-uart/` and leaves the users' `tmux` as it is. Tests:
 `python3 tools/et-uart/test_et_uart.py` (needs tmux; a pty stands in for the UART).
 

@@ -23,8 +23,13 @@ off, nothing is written to disk.
 Any user may run the read commands: they go through `sudo -u et-uart` (see sudoers in this directory).
 Consoles come from /etc/et-uart.conf (lines `NAME DEVICE [BAUD]`), or, without it, from the one FTDI FT4232H
 ("Quad RS232-HS") adapter on the host: interfaces 0..3 = card0-pmic, card0-sp, card0-mm, card0-maxion.
+
+`NAME DEVICE sniff` captures a UART that another program owns (aifoundry1: bvf-lab's BeagleV-Fire console)
+without opening it: the reader takes the device's received data from usbmon (/dev/usbmon<bus>, FTDI adapters
+only), so the owner keeps every byte. It sees only what the board sends, and only while the owner has the tty
+open (the adapter is not polled otherwise). send refuses such consoles.
 """
-import argparse, codecs, errno, fcntl, os, pwd, re, select, shlex, subprocess, sys, termios, time
+import argparse, codecs, errno, fcntl, glob, os, pwd, re, select, shlex, struct, subprocess, sys, termios, time
 
 SELF = os.path.realpath(__file__)
 SOCK = os.environ.get("ET_UART_SOCKET", "/run/et-uart/tmux.sock")
@@ -33,6 +38,7 @@ SVC_USER = os.environ.get("ET_UART_USER", "et-uart")
 UNIT = "et-uart.service"
 PRIVATE_TMUX = "/usr/local/lib/et-uart/tmux"        # install.sh puts Ubuntu's tmux here when only a snap exists
 HISTORY = 50000
+SNIFF = "sniff"                                       # conf keyword: read the UART's USB traffic, never open it
 ROLES = ("pmic", "sp", "mm", "maxion")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 MARK_TAG = "[et-uart "
@@ -91,9 +97,10 @@ def parse_conf(text):
         if not line:
             continue
         if len(line) not in (2, 3) or not NAME_RE.match(line[0]) or not line[1].startswith("/dev/"):
-            raise ValueError(f"line {i}: want NAME /dev/DEVICE [BAUD]")
-        baud = int(line[2]) if len(line) == 3 else 115200
-        if baud not in BAUDS:
+            raise ValueError(f"line {i}: want NAME /dev/DEVICE [BAUD|sniff]")
+        baud = line[2] if len(line) == 3 else "115200"
+        baud = baud if baud == SNIFF else int(baud) if baud.isdigit() else -1
+        if baud != SNIFF and baud not in BAUDS:
             raise ValueError(f"line {i}: unsupported baud {baud}")
         out.append((line[0], line[1], baud))
     if len({c[0] for c in out}) != len(out):
@@ -181,6 +188,8 @@ def reader(name, dev, baud, stamp=True, retry=2.0):
             text = "".join(ch for ch in ln.decode("utf-8", "replace") if ch.isprintable())[:200]
             if text:
                 put(c.line(f"mark: {text}"))
+    if baud == SNIFF:
+        return sniffer(name, dev, put, c, stdin_ready, title, retry)
     put(c.line(f"{name}: reader started for {dev} ({baud} 8N1)"))
     while True:
         try:
@@ -223,6 +232,89 @@ def reader(name, dev, baud, stamp=True, retry=2.0):
                 put(c.feed(data))
         os.close(fd)
         title(f"{name}: {dev} closed")
+        time.sleep(retry)
+
+
+# ---------------------------------------------------------------- the usbmon reader (consoles owned by others)
+
+MON_HDR = struct.Struct("<QBBBBHbbqiiII8s")          # usbmon binary API, struct mon_bin_hdr as read() returns it
+MON_IOCG_STATS = 0x80089203                           # _IOR(0x92, 3, struct mon_bin_stats {u32 queued, dropped})
+
+
+def usb_of_tty(dev, sysfs="/sys"):
+    """The USB side of a ttyUSB: bus, device number, bulk-in endpoint and its packet size. FTDI only, because
+    the reader strips FTDI's two status bytes from every packet."""
+    tty = os.path.basename(os.path.realpath(dev))
+    intf = os.path.realpath(f"{sysfs}/class/tty/{tty}/device/..")
+    drv = os.path.basename(os.path.realpath(f"{intf}/driver"))
+    if drv != "ftdi_sio":
+        raise OSError(errno.ENODEV, f"{tty} is driven by {drv}, not ftdi_sio")
+    usbdev = os.path.dirname(intf)
+    for ep in sorted(glob.glob(f"{intf}/ep_*")):
+        if readfile(f"{ep}/direction").strip() == "in" and readfile(f"{ep}/type").strip() == "Bulk":
+            return dict(tty=tty, port=os.path.basename(usbdev), devpath=usbdev,
+                        bus=int(readfile(f"{usbdev}/busnum")), devnum=int(readfile(f"{usbdev}/devnum")),
+                        ep=int(os.path.basename(ep)[3:], 16), mps=int(readfile(f"{ep}/wMaxPacketSize"), 16))
+    raise OSError(errno.ENODEV, f"{tty}: no bulk-in endpoint")
+
+
+def ftdi_payload(event, usb):
+    """One usbmon read() -> the UART bytes in it, or None if the event is not a completed read of our device.
+    FTDI sends the data in packets of the endpoint's size, each led by two modem/line status bytes."""
+    if len(event) < MON_HDR.size:
+        return None
+    (_, typ, xfer, epnum, devnum, bus, _, flag_data, _, _, status, _, len_cap, _) = MON_HDR.unpack_from(event)
+    if (typ, xfer, epnum, devnum, bus) != (ord("C"), 3, usb["ep"], usb["devnum"], usb["bus"]) \
+            or flag_data != 0 or status != 0:
+        return None
+    data = event[MON_HDR.size:MON_HDR.size + len_cap]
+    return b"".join(data[i + 2:i + usb["mps"]] for i in range(0, len(data), usb["mps"]))
+
+
+def sniffer(name, dev, put, c, stdin_ready, title, retry=2.0):
+    put(c.line(f"{name}: sniffing {dev} over usbmon (another program owns the tty)"))
+    while True:
+        try:
+            usb = usb_of_tty(dev)
+            fd = os.open(f"/dev/usbmon{usb['bus']}", os.O_RDONLY | os.O_NONBLOCK)
+        except OSError as e:
+            title(f"{name}: {dev} {e.strerror}")
+            put(c.line(f"cannot sniff {dev}: {e.strerror or e}; retrying"))
+            end = time.time() + retry * 5
+            while time.time() < end:
+                if select.select([0], [], [], max(0, end - time.time()))[0]:
+                    stdin_ready()
+            continue
+        title(f"{name}: {usb['tty']} usb {usb['port']} ep 0x{usb['ep']:02x} (sniffing)")
+        put(c.line(f"{name}: sniffing {usb['tty']} = usb {usb['port']} (bus {usb['bus']} dev {usb['devnum']}) "
+                   f"ep 0x{usb['ep']:02x}"))
+        dropped = None
+        while True:
+            r = select.select([fd, 0], [], [], 5)[0]
+            if 0 in r:
+                stdin_ready()
+            if fd in r:
+                try:
+                    data = os.read(fd, MON_HDR.size + 65536)
+                except OSError as e:
+                    if e.errno in (errno.EAGAIN, errno.EINTR):
+                        continue
+                    put(c.line(f"{name}: usbmon read error: {e.strerror}; reopening")); break
+                payload = ftdi_payload(data, usb)
+                if payload:
+                    put(c.feed(payload))
+                continue
+            try:                                    # quiet for 5 s: still the same device? anything dropped?
+                if int(readfile(f"{usb['devpath']}/devnum")) != usb["devnum"]:
+                    raise OSError(errno.ENODEV, "device renumbered")
+                st = bytearray(8); fcntl.ioctl(fd, MON_IOCG_STATS, st)
+                d = struct.unpack("<II", st)[1]
+                if dropped is not None and d > dropped:
+                    put(c.line(f"{name}: usbmon dropped {d - dropped} events; output may have gaps"))
+                dropped = d
+            except OSError as e:
+                put(c.line(f"{name}: {e.strerror or e}; reopening")); break
+        os.close(fd)
         time.sleep(retry)
 
 
@@ -342,7 +434,9 @@ def wait(name, regex, since, timeout):
 
 
 def send(name, text):
-    dev = {n: d for n, d, _ in consoles()}.get(name) or die(f"no console {name!r}")
+    dev, baud = {n: (d, b) for n, d, b in consoles()}.get(name) or die(f"no console {name!r}")
+    if baud == SNIFF:
+        die(f"{name} is sniffed: another program owns {dev}; type through that program")
     run_as_service(["mark", "-c", name, f"send: {text}"], wait=True)
     fd = os.open(dev, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)    # root may open past TIOCEXCL
     try:
@@ -380,7 +474,7 @@ def main(argv=None):
     p = sub.add_parser("send"); p.add_argument("name"); p.add_argument("text")
     for c in ("start", "stop", "restart"):
         sub.add_parser(c)
-    p = sub.add_parser("_read"); p.add_argument("name"); p.add_argument("dev"); p.add_argument("baud", type=int)
+    p = sub.add_parser("_read"); p.add_argument("name"); p.add_argument("dev"); p.add_argument("baud", type=lambda v: v if v == SNIFF else int(v))
     a = ap.parse_args(argv)
 
     me = pwd.getpwuid(os.geteuid()).pw_name

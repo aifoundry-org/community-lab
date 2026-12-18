@@ -30,6 +30,10 @@ class Config(unittest.TestCase):
         for bad in ("Card /dev/x", "a b", "a /dev/x 1234", "a /dev/x\na /dev/y", "a /dev/x 1 2"):
             self.assertRaises(ValueError, eu.parse_conf, bad)
 
+    def test_parse_sniff(self):
+        self.assertEqual(eu.parse_conf("bvf /dev/serial/by-id/x sniff\n"), [("bvf", "/dev/serial/by-id/x", "sniff")])
+        self.assertRaises(ValueError, eu.parse_conf, "bvf /dev/x snif\n")
+
     def test_detect(self):
         with tempfile.TemporaryDirectory() as d:
             byp, cls = os.path.join(d, "by-path"), os.path.join(d, "class")
@@ -138,5 +142,42 @@ class Live(unittest.TestCase):
         self.assertIn("ok", self.run_ok("status"))                         # the reader keeps going
 
 
+class Sniff(unittest.TestCase):
+    USB = dict(bus=1, devnum=2, ep=0x81, mps=64)
+
+    def event(self, data, typ="C", ep=0x81, dev=2, bus=1, status=0, flag_data=0):
+        return eu.MON_HDR.pack(7, ord(typ), 3, ep, dev, bus, 0, flag_data, 0, 0, status, len(data), len(data),
+                               bytes(8)) + data
+
+    def test_strips_ftdi_status_per_packet(self):
+        pkt1 = b"\x01\x60" + b"a" * 62
+        pkt2 = b"\x01\x60" + b"bc\n"
+        self.assertEqual(eu.ftdi_payload(self.event(pkt1 + pkt2), self.USB), b"a" * 62 + b"bc\n")
+        self.assertEqual(eu.ftdi_payload(self.event(b"\x01\x60"), self.USB), b"")     # idle poll
+
+    def test_ignores_other_events(self):
+        d = b"\x01\x60hi"
+        for kw in (dict(typ="S"), dict(ep=0x02), dict(ep=0x83), dict(dev=3), dict(bus=2), dict(status=-2),
+                   dict(flag_data=ord("<"))):
+            self.assertIsNone(eu.ftdi_payload(self.event(d, **kw), self.USB), kw)
+        self.assertIsNone(eu.ftdi_payload(b"short", self.USB))
+
+    def test_usb_of_tty(self):
+        with tempfile.TemporaryDirectory() as t:
+            dev = f"{t}/devices/usb1/1-8"; intf = f"{dev}/1-8:1.0"
+            for p, v in ((f"{dev}/busnum", "1\n"), (f"{dev}/devnum", "2\n"), (f"{intf}/ep_02/direction", "out\n"),
+                         (f"{intf}/ep_02/type", "Bulk\n"), (f"{intf}/ep_81/direction", "in\n"),
+                         (f"{intf}/ep_81/type", "Bulk\n"), (f"{intf}/ep_81/wMaxPacketSize", "0040\n")):
+                os.makedirs(os.path.dirname(p), exist_ok=True); open(p, "w").write(v)
+            os.makedirs(f"{intf}/ttyUSB0"); os.makedirs(f"{t}/drivers/ftdi_sio"); os.makedirs(f"{t}/class/tty/ttyUSB0")
+            os.symlink(f"{t}/drivers/ftdi_sio", f"{intf}/driver")
+            os.symlink(f"{intf}/ttyUSB0", f"{t}/class/tty/ttyUSB0/device")   # the usb-serial port; its parent is the interface
+            u = eu.usb_of_tty("/dev/ttyUSB0", sysfs=t)
+            self.assertEqual((u["port"], u["bus"], u["devnum"], u["ep"], u["mps"]), ("1-8", 1, 2, 0x81, 64))
+            os.remove(f"{intf}/driver"); os.makedirs(f"{t}/drivers/pl2303"); os.symlink(f"{t}/drivers/pl2303", f"{intf}/driver")
+            self.assertRaises(OSError, eu.usb_of_tty, "/dev/ttyUSB0", sysfs=t)
+
+
 if __name__ == "__main__":
     unittest.main()
+

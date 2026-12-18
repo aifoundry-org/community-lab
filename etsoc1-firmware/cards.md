@@ -94,8 +94,8 @@ A local build of et-platform `89e1b4f` (production) reproduces its loaded bytes 
 - Users: GitHub Actions runner `actions.runner.nekkoai-hf-hackathon.aifoundry1-et-soc1` (stop it for the
   window after checking no job runs; `et-lab-health` reports `jobs running`). `et-opens`/`et-usaged` log opens.
 - Serial consoles (connected 2026-12-17): one FT4232H on host USB port `1-5`, wired to **card0 only** (a
-  reset of card1 produced nothing on any port). The BeagleV-Fire console, an FT232R (serial `A50285BI`, port `1-8`, used by `bvf-lab`), holds
-  `ttyUSB0`, so tty numbers are shifted as on aifoundry2: by-path `usb-0:5:1.<i>` i=0 `ttyUSB1` PMIC,
+  reset of card1 produced nothing on any port). The BeagleV-Fire console, an FT232R (serial `A50285BI`, port `1-8`, owned by `bvf-lab`; `et-uart`
+  sniffs it over usbmon as `bvf`), holds `ttyUSB0`, so tty numbers are shifted as on aifoundry2: by-path `usb-0:5:1.<i>` i=0 `ttyUSB1` PMIC,
   i=1 `ttyUSB2` SP, i=2 `ttyUSB3` Master Minion, i=3 `ttyUSB4` Maxion (silent with the production BL2).
 - Warm resets 2026-12-17 13:57 (card0) and 13:58 (card1): both back in <=1 s at Gen4 x8, `et-lab-health`
   OK afterwards. For card0 the stock CLI then crashed (`SIGABRT`: reopening `/dev/et0_mgmt` while the card
