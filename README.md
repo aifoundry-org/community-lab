@@ -60,14 +60,16 @@ ask on Discord first.
 
 ## Sharing the cards
 
-The cards are shared, and an ET-SoC-1 card is easy to wedge for everyone at once. On every host:
+The cards are shared, and an ET-SoC-1 card is easy to wedge for everyone at once. The hosts have a set of lab
+tools for this; their source, install notes and history are in `tools/lab/` of
+[yaroslavvb/et-soc1-prototyping](https://github.com/yaroslavvb/et-soc1-prototyping/tree/main/tools/lab):
 
 - `et-who` lists who holds a card (`/dev/et*` nodes and card locks); `et-who --check` fails if anyone does.
 - Run anything that uses card N under `flock /run/lock/etsoc-shire<N>.lock`, and hold the lock for the whole
   sequence; some monitors open the card whenever the lock is free.
 - `et-lab-health` is a read-only health check of the host and its cards; `et-lab-manifest` prints the machine
   facts a measurement should record; `et-usage` shows who used the cards and when; `et-pvt-top` is a live
-  temperature/voltage readout per shire (it opens the card itself, so take the lock).
+  temperature/voltage readout per shire (it opens the card itself, so take the lock; not on aifoundry3).
 - `et-reset N` is a checked reset of one card. Coordinate on Discord first: it kills whatever runs on it.
 - Firmware changes (OTA) follow [etsoc1-firmware/AGENTS.md](etsoc1-firmware/AGENTS.md), no shortcuts.
 
