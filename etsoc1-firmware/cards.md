@@ -19,15 +19,16 @@ A local build of et-platform `89e1b4f` (production) reproduces its loaded bytes 
 2026-12-17); the whole ELF differs only in toolchain `.comment`/debug sections. et-platform `master` at
 `1aaf55095` has the same firmware sources as `89e1b4f`.
 
-## aifoundry3 card0  (as of 2026-12-17 16:35 local)
+## aifoundry3 card0  (as of 2026-12-17 17:04 local)
 
 - PCI `0000:02:00.0`, devnum 0, `/dev/et0_mgmt`, lock `/run/lock/etsoc-shire0.lock`, Gen4 x8, 32 GB.
 - PMIC 1.5.0, running slot 1, hash `e722...`; OTA of either image above skips the PMIC.
-- **Active bank: BL2 `275d41aff (linux)`** = PR #143 + Maxion clock debug op + the Maxion rail fix
-  (sha256 `fce32e7428cf072115d724d0b4502c621d6d5ffee8739fa5d43c37233b665891`). Boots with the rail at 850 mV,
-  both Maxion PLLs locked, stub alive on 4 harts (6/6 boots). Test suite not rerun on this build.
-- **Passive bank: BL2 `64cbe5ffa (linux)`** = PR #143 (`c3ee51a637365a744b4941a92fe691cdb95a95c79a1fed51e35d5802a123a3d2`),
-  which has the 600 mV Maxion rail bug. Production (`a70243b8...`) is the base image to roll back to.
+- **Active bank: BL2 `8def0b9dd (linux)`** = PR #143 v2: rail fix + no Maxion boot after a failed
+  `Maxion_Init()` (sha256 `392081120fbda913f3c5d74fb0a4442d519ffb8b6be39ae9cd4472370337857b`). Rail 850 mV,
+  stub alive on 4 harts, single-card test suite passed.
+- **Passive bank: BL2 `275d41aff (linux)`** = PR #143 + Maxion clock debug op + rail fix
+  (`fce32e7428cf072115d724d0b4502c621d6d5ffee8739fa5d43c37233b665891`). Production (`a70243b8...`) is the
+  base image to roll back to.
 - Any linux BL2 without the fix leaves the Maxion rail at 600 mV: about half the boots print
   `Error programming Maxion Core PLL` (plus one Critical `SP Runtime Error` event) and the Maxion runs only on
   those boots, on the reference clock. Fixed in et-platform PR #143 (rail from the VMIN LUT point that
