@@ -69,7 +69,7 @@ tools for this; their source, install notes and history are in `tools/lab/` of
   sequence; some monitors open the card whenever the lock is free.
 - `et-lab-health` is a read-only health check of the host and its cards; `et-lab-manifest` prints the machine
   facts a measurement should record; `et-usage` shows who used the cards and when; `et-pvt-top` is a live
-  temperature/voltage readout per shire (it opens the card itself, so take the lock; not on aifoundry3). Its
+  temperature/voltage readout per shire (it opens the card itself, so take the lock). Its
   source is [etsoc1-firmware/tools/et-pvt-top](etsoc1-firmware/tools/et-pvt-top).
 - `et-reset N` is a checked reset of one card. Coordinate on Discord first: it kills whatever runs on it.
 - Firmware changes (OTA) follow [etsoc1-firmware/AGENTS.md](etsoc1-firmware/AGENTS.md), no shortcuts.
