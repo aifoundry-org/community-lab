@@ -69,15 +69,16 @@ tools for this; their source, install notes and history are in `tools/lab/` of
   sequence; some monitors open the card whenever the lock is free.
 - `et-lab-health` is a read-only health check of the host and its cards; `et-lab-manifest` prints the machine
   facts a measurement should record; `et-usage` shows who used the cards and when; `et-pvt-top` is a live
-  temperature/voltage readout per shire (it opens the card itself, so take the lock; not on aifoundry3).
+  temperature/voltage readout per shire (it opens the card itself, so take the lock; not on aifoundry3). Its
+  source is [etsoc1-firmware/tools/et-pvt-top](etsoc1-firmware/tools/et-pvt-top).
 - `et-reset N` is a checked reset of one card. Coordinate on Discord first: it kills whatever runs on it.
 - Firmware changes (OTA) follow [etsoc1-firmware/AGENTS.md](etsoc1-firmware/AGENTS.md), no shortcuts.
 
 ## In this repository
 
 - [etsoc1-firmware/](etsoc1-firmware/AGENTS.md): rebuilding and OTA-installing ET-SoC-1 service-processor
-  firmware on the lab's cards. Start with its `AGENTS.md`; per-card state is in `cards.md`; offline image tools
-  are in `tools/` (`python3 tools/test_etfw.py` runs their tests).
+  firmware on the lab's cards. Start with its `AGENTS.md`; per-card state is in `cards.md`; `tools/` has the
+  offline image tool `etfw.py` and the live PVT monitor `et-pvt-top` (each with a `test_*.py`).
 - [AGENTS.md](AGENTS.md): where coding agents start.
 
 ## Related repositories

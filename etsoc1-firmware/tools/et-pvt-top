@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""et-pvt-top: live per-shire PVT (temperature / voltage / process) readout for ET-SOC1.
+
+Talks straight to /dev/etN_mgmt (ETSOC1_IOCTL_PUSH_SQ / POP_CQ) using
+DM_CMD_GET_ASIC_PVT_SAMPLES (74), in et-platform since 1aaf55095 (the lab's 89e1b4f BL2 has it).
+Pure PVT register reads on the SoC; never touches the PMIC.
+
+It opens the card's management node itself: run it under the card's lock,
+flock -w 60 /run/lock/etsoc-shire<N>.lock et-pvt-top -d <N> ...
+Responses that are not its own are dropped, so do not share the node with another management client.
+Installed on the lab hosts as /usr/local/bin/et-pvt-top (sha256 f8f616d5..., this file before these notes).
+"""
+import argparse, ctypes, fcntl, os, select, struct, sys, time, curses, json
+
+MAGIC = 0xE7
+def _IOC(d, t, nr, sz): return (d << 30) | (sz << 16) | (t << 8) | nr
+class cmd_desc(ctypes.Structure):
+    _fields_ = [("cmd", ctypes.c_void_p), ("size", ctypes.c_uint16), ("sq_index", ctypes.c_uint16), ("flags", ctypes.c_uint8)]
+class rsp_desc(ctypes.Structure):
+    _fields_ = [("rsp", ctypes.c_void_p), ("size", ctypes.c_uint16), ("cq_index", ctypes.c_uint16)]
+IOCTL_PUSH_SQ = _IOC(1, MAGIC, 6, ctypes.sizeof(cmd_desc))
+IOCTL_POP_CQ  = _IOC(3, MAGIC, 7, ctypes.sizeof(rsp_desc))
+IOCTL_GET_SQ_MAX_MSG_SIZE = _IOC(2, MAGIC, 4, 2)
+
+DM_CMD_GET_ASIC_PVT_SAMPLES = 74
+G_TS, G_PD, G_VM, G_MEM, G_IO, G_PS, G_HILO = range(7)
+NMIN, NMEM = 34, 8
+MAX_WORDS = 234
+
+class Dev:
+    def __init__(self, n):
+        self.fd = os.open(f"/dev/et{n}_mgmt", os.O_RDWR)
+        self.ep = select.epoll(); self.ep.register(self.fd, select.EPOLLIN)
+        self.tag = 1
+        self.rsp_max = 512
+    def _ioctl(self, req, obj):
+        fcntl.ioctl(self.fd, req, obj)
+    def request(self, group, first=0, count=0xFF, timeout=2.0):
+        # cmd header: size(u16) tag(u16) msg(u16) flags(u16) ; payload: group first count pad[5]
+        payload = struct.pack("<BBB5x", group, first, count)
+        # cmd_hdr.size follows the host DeviceManagement convention: header (8) + payload
+        hdr = struct.pack("<HHHH", 8 + len(payload), self.tag, DM_CMD_GET_ASIC_PVT_SAMPLES, 0)
+        tag = self.tag; self.tag = (self.tag + 1) & 0xFFFF
+        msg = hdr + payload
+        buf = ctypes.create_string_buffer(msg, len(msg))
+        cd = cmd_desc(ctypes.addressof(buf), len(msg), 0, 0)
+        self._ioctl(IOCTL_PUSH_SQ, cd)
+        deadline = time.time() + timeout
+        while True:
+            left = deadline - time.time()
+            if left <= 0: raise TimeoutError("no response")
+            if not self.ep.poll(left): continue
+            rb = ctypes.create_string_buffer(self.rsp_max)
+            rd = rsp_desc(ctypes.addressof(rb), self.rsp_max, 0)
+            try: self._ioctl(IOCTL_POP_CQ, rd)
+            except OSError as e:
+                if e.errno in (11, 61): continue  # EAGAIN / ENODATA
+                raise
+            r = rb.raw
+            size, rtag, msg, flags = struct.unpack_from("<HHHH", r, 0)
+            if rtag != tag or msg != DM_CMD_GET_ASIC_PVT_SAMPLES:
+                continue  # stale response from someone else; drop
+            lat, status = struct.unpack_from("<qi", r, 8)
+            g, fi, cnt, stride, total, tsres = struct.unpack_from("<BBBBBB", r, 24)
+            fault, = struct.unpack_from("<Q", r, 32)
+            words = struct.unpack_from(f"<{cnt*stride}H", r, 40)
+            entries = [list(words[i*stride:(i+1)*stride]) for i in range(cnt)]
+            return dict(status=status, lat_us=lat, group=g, first=fi, count=cnt, stride=stride, total=total, fault=fault, entries=entries, tsres=tsres)
+
+def s16(v): return v - 65536 if v > 32767 else v
+
+# TS codes -> degC (firmware patch 0003 v2 returns raw codes). RUN_1 mode constants from bl2_pvt_controller.h:
+# G=57400, H=249400, CAL5=4096 (12-bit). degC = (G + H*code/CAL5 - H/2) / 1000
+TS_G, TS_H, TS_CAL5 = 57400, 249400, 4096
+def ts_degc(code, res=0):
+    cal5 = TS_CAL5 >> (2 * res)          # 12/10/8-bit codes
+    return (TS_G + TS_H * code / cal5 - TS_H / 2) / 1000.0
+
+def read_all(dev, want_vm=True):
+    out = {}
+    ts = dev.request(G_TS, 0, NMIN)
+    res = ts["tsres"]
+    out["ts_code"] = [list(e) for e in ts["entries"]]           # raw codes (current, high, low)
+    out["ts"] = [[round(ts_degc(x, res), 2) for x in e] for e in ts["entries"]]  # degC with 0.06 C resolution
+    out["ts_fault"] = ts["fault"]; out["lat"] = ts["lat_us"]; out["ts_res"] = res
+    io = dev.request(G_IO, 0, 1)
+    e = io["entries"][0] if io["entries"] else [0]*15
+    out["io_ts_code"] = list(e[0:3]); out["io_ts"] = [round(ts_degc(x, io["tsres"]), 2) for x in e[0:3]]
+    out["io_pd"] = e[3:6]; out["io_vm"] = e[6:15]; out["io_fault"] = io["fault"]
+    if want_vm:
+        vm = []
+        for first in (0, 26):
+            r = dev.request(G_VM, first, 26)
+            vm += r["entries"]
+            out["vm_fault"] = out.get("vm_fault", 0) | r["fault"]
+        out["vm"] = vm
+        out["mem"] = dev.request(G_MEM, 0, NMEM)["entries"]
+        out["ps"] = dev.request(G_PS, 0, 1)["entries"]
+        out["pd"] = dev.request(G_PD, 0, NMIN)["entries"]
+    return out
+
+# Minion shire IDs 0..33: physical layout on ET-SOC1 is a grid; render as a 6x6 (ids 0..33, 2 blanks)
+def draw(stdscr, dev, args):
+    curses.curs_set(0); stdscr.nodelay(True)
+    if curses.has_colors():
+        curses.start_color(); curses.use_default_colors()
+        for i, c in enumerate((curses.COLOR_CYAN, curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED, curses.COLOR_MAGENTA), 1):
+            curses.init_pair(i, c, -1)
+    def tcol(t):
+        if t < 45: return curses.color_pair(1)
+        if t < 60: return curses.color_pair(2)
+        if t < 75: return curses.color_pair(3)
+        if t < 90: return curses.color_pair(4)
+        return curses.color_pair(5) | curses.A_BOLD
+    hist = {}
+    while True:
+        try:
+            d = read_all(dev, want_vm=not args.temp_only)
+        except Exception as ex:
+            stdscr.erase(); stdscr.addstr(0, 0, f"error: {ex}"); stdscr.refresh(); time.sleep(1); continue
+        stdscr.erase(); y = 0
+        cur = [e[0] for e in d["ts"]]; hi = [e[1] for e in d["ts"]]; lo = [e[2] for e in d["ts"]]
+        valid = [c for i, c in enumerate(cur) if not (d["ts_fault"] >> i) & 1]
+        avg = sum(valid)/len(valid) if valid else 0
+        stdscr.addstr(y, 0, f"et-pvt-top  dev{args.device}  {time.strftime('%H:%M:%S')}  interval {args.interval:.1f}s  dev-latency {d['lat']} us", curses.A_BOLD); y += 1
+        stdscr.addstr(y, 0, f"Minion shires: avg {avg:5.2f} C  min {min(valid) if valid else 0:5.1f}  max {max(valid) if valid else 0:5.1f}   "
+                            f"IOShire {d['io_ts'][0]:5.1f} C (lo {d['io_ts'][2]:.1f} hi {d['io_ts'][1]:.1f})   [q]uit [r]eset hi/lo [v]oltage toggle"); y += 2
+        # temperature grid: 34 shires, 7 columns
+        stdscr.addstr(y, 0, "Temperature C  (cur  lo/hi)   * = sample fault"); y += 1
+        cols = 6
+        for i in range(NMIN):
+            r, c = divmod(i, cols)
+            fault = (d["ts_fault"] >> i) & 1
+            s = f"S{i:02d} {'    *' if fault else f'{cur[i]:5.1f}'} {lo[i]:5.1f}/{hi[i]:5.1f}"
+            stdscr.addstr(y + r, c * 23, s, tcol(cur[i]) if not fault else curses.A_DIM)
+        y += (NMIN + cols - 1) // cols + 1
+        # bar chart
+        stdscr.addstr(y, 0, "Per-shire bars (30..100 C):"); y += 1
+        maxw = max(10, min(curses.COLS - 10, 70))
+        for i in range(NMIN):
+            w = int(max(0, min(1, (cur[i] - 30) / 70)) * maxw)
+            stdscr.addstr(y, 0, f"S{i:02d} ", curses.A_DIM)
+            stdscr.addstr(y, 4, "#" * w, tcol(cur[i])); stdscr.addstr(y, 5 + maxw, f"{cur[i]:5.1f}")
+            y += 1
+            if y >= curses.LINES - 1: break
+        if not args.temp_only and y + 6 < curses.LINES:
+            y += 1
+            stdscr.addstr(y, 0, "Voltage mV (cur lo/hi)   Minion shires: VDD_MNN | VDD_SRAM | VDD_NOC", curses.A_BOLD); y += 1
+            for i, e in enumerate(d["vm"]):
+                if y >= curses.LINES - 1: break
+                if i % 2 == 0:
+                    line = ""
+                sram, noc, mnn = e[0:3], e[3:6], e[6:9]
+                line += f"S{i:02d} mnn {mnn[0]:4d} {mnn[2]:4d}/{mnn[1]:4d}  sram {sram[0]:4d} {sram[2]:4d}/{sram[1]:4d}  noc {noc[0]:4d} {noc[2]:4d}/{noc[1]:4d}   "
+                if i % 2 == 1 or i == len(d["vm"]) - 1:
+                    stdscr.addstr(y, 0, line[:curses.COLS-1]); y += 1
+            if y < curses.LINES - 2:
+                io = d["io_vm"]; ps = d["ps"][0] if d["ps"] else [0]*6
+                stdscr.addstr(y, 0, f"IOShire vm: noc {io[0]} 0p75 {io[3]} mxn {io[6]}   PShire: pshr {ps[0]} noc {ps[3]}   "
+                                    + "MemShire vdd_ms: " + " ".join(f"{m[0]}" for m in d["mem"]) + "  noc: " + " ".join(f"{m[3]}" for m in d["mem"])); y += 1
+        stdscr.refresh()
+        t0 = time.time()
+        while time.time() - t0 < args.interval:
+            ch = stdscr.getch()
+            if ch in (ord('q'), 27): return
+            if ch == ord('r'): dev.request(G_HILO, 0, 0)
+            if ch == ord('v'): args.temp_only = not args.temp_only
+            time.sleep(0.05)
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-d", "--device", type=int, default=0)
+    ap.add_argument("-i", "--interval", type=float, default=1.0)
+    ap.add_argument("-1", "--once", action="store_true", help="print one snapshot (text) and exit")
+    ap.add_argument("-j", "--json", action="store_true", help="with --once/--log: JSON output")
+    ap.add_argument("--log", action="store_true", help="stream one JSON line per interval to stdout (no UI)")
+    ap.add_argument("-t", "--temp-only", action="store_true", help="temperatures only (fewer DM requests)")
+    ap.add_argument("--reset-hilo", action="store_true", help="reset the hardware high/low latches and exit")
+    a = ap.parse_args()
+    dev = Dev(a.device)
+    if a.reset_hilo:
+        r = dev.request(G_HILO, 0, 0); print("hilo reset status", r["status"]); return
+    if a.once or a.log:
+        while True:
+            d = read_all(dev, want_vm=not a.temp_only); d["time"] = time.time()
+            if a.json or a.log:
+                print(json.dumps(d)); sys.stdout.flush()
+            else:
+                print(f"Minion shire temperatures (C): cur lo/hi [raw code]   fault_mask=0x{d['ts_fault']:x}  ts_res={d['ts_res']}  latency {d['lat']} us")
+                for i, e in enumerate(d["ts"]): print(f"  S{i:02d}: {e[0]:6.2f}  {e[2]:6.2f}/{e[1]:6.2f}   [{d['ts_code'][i][0]}]")
+                print(f"  IOShire: {d['io_ts'][0]:.2f} {d['io_ts'][2]:.2f}/{d['io_ts'][1]:.2f}   [{d['io_ts_code'][0]}]")
+                if not a.temp_only:
+                    print("Minion shire voltages mV (cur lo/hi) sram | noc | mnn:")
+                    for i, e in enumerate(d["vm"]): print(f"  S{i:02d}: {e[0]:4d} {e[2]:4d}/{e[1]:4d} | {e[3]:4d} {e[5]:4d}/{e[4]:4d} | {e[6]:4d} {e[8]:4d}/{e[7]:4d}")
+                    print("MemShire vm (vdd_ms cur lo/hi | noc cur lo/hi):", [(m[0], m[2], m[1], m[3], m[5], m[4]) for m in d["mem"]])
+                    print("IOShire vm noc/0p75/mxn:", d["io_vm"][0::3], " PShire pshr/noc:", d["ps"][0][0::3] if d["ps"] else None)
+                    print("Process detectors (cur):", [p[0] for p in d["pd"]])
+            if a.once: return
+            time.sleep(a.interval)
+    curses.wrapper(draw, dev, a)
+
+if __name__ == "__main__":
+    main()

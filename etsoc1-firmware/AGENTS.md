@@ -7,8 +7,10 @@ cards.
 Facts are marked **proven** (observed on a card), **source** (read in et-platform code) or **unproven**.
 Per-card facts and known-good image pins live in [cards.md](cards.md). Update both after every deployment.
 
-Tools: [`tools/etfw.py`](tools/etfw.py) (stdlib Python 3.9+, offline; `trace` only reads BAR0; paths below are
-relative to this directory). Tests: `python3 tools/test_etfw.py`.
+Tools (paths below are relative to this directory): [`tools/etfw.py`](tools/etfw.py) (stdlib Python 3.9+,
+offline; `trace` only reads BAR0) and [`tools/et-pvt-top`](tools/et-pvt-top) (live per-shire temperatures and
+voltages over `DM_CMD_GET_ASIC_PVT_SAMPLES`; opens the card, so run it under the card lock). Tests:
+`python3 tools/test_etfw.py`, `python3 tools/test_et_pvt_top.py`.
 
 ## 1. Rules that actually matter
 
@@ -191,7 +193,8 @@ know who can power-cycle the host if the card does not come back (cards.md), and
    /opt/et/bin/pcie_st_launchKernel1M --mode=pcie      # 2/2, ~77 s
    ```
    Read the gtest summary and exit code, not a wrapper's filtered output. Check temperature between tests
-   (`dev_mngt_service -m DM_CMD_GET_MODULE_CURRENT_TEMPERATURE`) against the card's normal value in cards.md.
+   (`et-pvt-top -d <N> -1 -t` under the lock, or `dev_mngt_service -m DM_CMD_GET_MODULE_CURRENT_TEMPERATURE`)
+   against the card's normal value in cards.md.
 10. **Outbound OTA** (section 6), still in the same window, unless the card's owner decides otherwise.
 11. **Restore** the services you stopped and check they work with the card. Record the result in cards.md:
     what you *verified* is in each bank vs. what you infer, shas, tests, anything odd.
