@@ -227,6 +227,9 @@ afterwards (same candidate file, same checks).
 - With `RT_ERROR_THRESHOLD 0` every `LOG_LEVEL_ERROR` line in BL2 raises a Critical `SP Runtime Error`
   event (`Count Beyond Threshold: n` = errors since boot). An unsupported management command (e.g.
   `et-maxion` against a BL2 without command 75) is enough to raise one.
+- Maxion (linux BL2): check the rail before blaming PLLs or clocks. BL2 before the fix set it from VMIN LUT
+  point 0 (600 mV) for a 933/1000 MHz target; at 600 mV PLL lock is random and the boot RAM corrupts.
+- `systemd-run` starts in `/`: pass `-p WorkingDirectory=...` or absolute paths.
 - `scp` of several remote files: quote the remote brace list or loop; `{a,b}` is expanded locally.
 - aifoundry3's SSH sessions run in a mount namespace with read-only `/run` and parts of root; write logs
   under `/root` and do not try to remount.

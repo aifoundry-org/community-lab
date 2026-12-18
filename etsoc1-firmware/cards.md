@@ -19,19 +19,19 @@ A local build of et-platform `89e1b4f` (production) reproduces its loaded bytes 
 2026-12-17); the whole ELF differs only in toolchain `.comment`/debug sections. et-platform `master` at
 `1aaf55095` has the same firmware sources as `89e1b4f`.
 
-## aifoundry3 card0  (as of 2026-12-17 14:34 local)
+## aifoundry3 card0  (as of 2026-12-17 16:35 local)
 
 - PCI `0000:02:00.0`, devnum 0, `/dev/et0_mgmt`, lock `/run/lock/etsoc-shire0.lock`, Gen4 x8, 32 GB.
 - PMIC 1.5.0, running slot 1, hash `e722...`; OTA of either image above skips the PMIC.
-- **Active bank: BL2 `64cbe5ffa (linux)`** = et-platform PR #143 (Maxion control, `DM_CMD_MAXION_CTL`) on
-  `1aaf55095`; candidate sha256 `c3ee51a637365a744b4941a92fe691cdb95a95c79a1fed51e35d5802a123a3d2`.
-  Single-card test suite passed (session 2026-12-17).
-- **Passive bank: BL2 `89e1b4f (production)`**, the base image above (the OTA round trip
-  PR #143 -> upstream linux -> production -> PR #143 on 2026-12-17 worked; outbound OTA is proven).
-- It is the only lab card running a **linux** BL2, the only one that powers and clocks the Maxion, and so
-  the only one that prints Maxion messages. About half of its boots print `Error programming Maxion Core
-  PLL` plus one Critical `SP Runtime Error` event. On exactly those boots the Maxion runs; on the others it
-  does not (see "Maxion PLL" in the 2026-12-17 session). Check with `et-maxion status` after every reset.
+- **Active bank: BL2 `275d41aff (linux)`** = PR #143 + Maxion clock debug op + the Maxion rail fix
+  (sha256 `fce32e7428cf072115d724d0b4502c621d6d5ffee8739fa5d43c37233b665891`). Boots with the rail at 850 mV,
+  both Maxion PLLs locked, stub alive on 4 harts (6/6 boots). Test suite not rerun on this build.
+- **Passive bank: BL2 `64cbe5ffa (linux)`** = PR #143 (`c3ee51a637365a744b4941a92fe691cdb95a95c79a1fed51e35d5802a123a3d2`),
+  which has the 600 mV Maxion rail bug. Production (`a70243b8...`) is the base image to roll back to.
+- Any linux BL2 without the fix leaves the Maxion rail at 600 mV: about half the boots print
+  `Error programming Maxion Core PLL` (plus one Critical `SP Runtime Error` event) and the Maxion runs only on
+  those boots, on the reference clock. Fixed in et-platform PR #143 (rail from the VMIN LUT point that
+  covers 1000 MHz, 850 mV on these cards).
 - Users: services `etsoc1-demo` and `etsoc1-chatbot` hold the card; stop before, start after.
 - After every card reset, re-apply the clock/TDP guard and check it prints `setting ...` then
   `verified minion=600MHz noc=400MHz tdp=0W`. Its success marker is keyed to the *host* boot, so a card reset
@@ -56,11 +56,12 @@ A local build of et-platform `89e1b4f` (production) reproduces its loaded bytes 
 - Host: Ubuntu 24.04, kernel 7.0.0-34-generic; SSH runs in a namespace with read-only `/run`; logs under
   `/root`. Has `et-reset` and `et-who`. Normal temperature under tests: ~47 C.
 
-## aifoundry2 card0  (as of 2026-12-17 13:54 local)
+## aifoundry2 card0  (as of 2026-12-17 16:26 local)
 
 - PCI `0000:02:00.0`, devnum 0, `/dev/et0_mgmt`, Gen4 x8, 32 GB, PMIC 1.5.0 `e722`.
-- Running BL2 `89e1b4f (production)` (thermal v2, from the SP console). Base image
-  `/root/et-firmware/flash-thermal-aifoundry2-card0.bin`.
+- Active BL2 `89e1b4f (production)` (thermal v2, from the SP console). Base image
+  `/root/et-firmware/flash-thermal-aifoundry2-card0.bin`. Passive bank: the Maxion rail fix
+  `275d41aff (linux)` (`fce32e74...`), booted once fine on this card.
 - Users: GitHub Actions runner `actions.runner.aifoundry-org-hf-hackathon.aifoundry2-et-soc1` (check no
   `Runner.Worker` is running, then stop the service for the window); `et-usaged` logs holders. No clock guard.
 - Warm reset 2026-12-17 13:53 via `et-reset 0`: back in <1 s at Gen4 x8; one correctable AER RxErr on root
@@ -76,7 +77,11 @@ A local build of et-platform `89e1b4f` (production) reproduces its loaded bytes 
   i=0 `ttyUSB1` PMIC, i=1 `ttyUSB2` SP, i=2 `ttyUSB3` Master Minion, i=3 `ttyUSB4` Maxion (silent with the
   production BL2, which does not start Maxion).
 
-## aifoundry1 card0 and card1  (as of 2026-12-17 14:00 local)
+## aifoundry1 card0 and card1  (as of 2026-12-17 16:28 local)
+
+- Both cards: active bank = their `/root/et-firmware/flash-thermal-aifoundry1-card<N>.bin` (restored
+  16:26/16:28), passive bank = the Maxion rail fix `275d41aff (linux)` composed on that card's base
+  (card0 `3e5738a0...`, card1 `72046ffb...`), each booted once fine (stub alive).
 
 - card0 `0000:01:00.0` devnum 0 `/dev/et0_mgmt`, 32 GB, PMIC 1.6.1 `46e4`, BL2 `89e1b4f (production)`, boot
   counters 10/10 (SP console). Overheats under load, watch temperature.
